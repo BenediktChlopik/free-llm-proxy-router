@@ -1,6 +1,7 @@
 package models
 
 import (
+	"log"
 	"os"
 	"strings"
 
@@ -27,13 +28,15 @@ func LoadCapabilities(path string) error {
 // DetectCapabilities returns all capabilities inferred from a model ID string.
 // Matching is based on the YAML patterns; no capabilities are hardcoded here.
 func DetectCapabilities(modelID string) []Capability {
+	log.Printf("debug: models: DetectCapabilities(%s)", modelID)
 	lower := strings.ToLower(modelID)
 	seen := map[Capability]bool{}
 	var caps []Capability
 
-	for _, pattern := range loadedCapabilityPatterns {
+	for i, pattern := range loadedCapabilityPatterns {
 		for _, kw := range pattern.Keywords {
 			if strings.Contains(lower, strings.ToLower(kw)) {
+				log.Printf("debug: models: DetectCapabilities pattern[%d]: %s contains %s -> %s", i, pattern.Capability, kw, pattern.Capability)
 				if !seen[pattern.Capability] {
 					seen[pattern.Capability] = true
 					caps = append(caps, pattern.Capability)
@@ -42,5 +45,6 @@ func DetectCapabilities(modelID string) []Capability {
 			}
 		}
 	}
+	log.Printf("debug: models: DetectCapabilities(%s): returning %v", modelID, caps)
 	return caps
 }

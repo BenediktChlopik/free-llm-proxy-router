@@ -200,7 +200,7 @@ func TestServer_ConfigAndFiltersReloadTogether(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for i := 0; i < 2000; i++ {
+		for i := range 2000 {
 			c := &with
 			if i%2 == 1 {
 				c = &without

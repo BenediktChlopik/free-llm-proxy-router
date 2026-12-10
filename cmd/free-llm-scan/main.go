@@ -43,6 +43,9 @@ func loadCatalogForRead(cfg *config.Config) (*catalog.Catalog, error) {
 }
 
 func main() {
+	// Verbose logging: include file:line info in every log line.
+	log.SetFlags(log.LstdFlags | log.Lshortfile)
+
 	root := &cobra.Command{
 		Use:   "free-llm-scan",
 		Short: "Discover and manage free LLM model catalog",

@@ -63,6 +63,7 @@ const streamReadBuffer = 32 << 10
 // Memory stays bounded by maxStreamPrefix whatever the provider sends: past
 // it the stream is committed and piped as is.
 func peekStream(status int, header http.Header, body io.Reader, progress func()) (*Response, error) {
+	log.Printf("debug: proxy/upstream_stream: peekStream: status=%d", status)
 	br := bufio.NewReaderSize(body, streamReadBuffer)
 	var prefix, line, data bytes.Buffer
 	usedModel := ""
@@ -81,23 +82,30 @@ func peekStream(status int, header http.Header, body io.Reader, progress func())
 		if len(payload) == 0 {
 			return nil
 		}
+		log.Printf("debug: proxy/upstream_stream: dispatch: payload=%s", string(payload)[:min(len(payload), 200)])
 		if bytes.Equal(payload, []byte("[DONE]")) {
+			log.Printf("debug: proxy/upstream_stream: dispatch: [DONE] -> emptyStream")
 			return &Response{StatusCode: status, Header: header, Body: prefix.Bytes(), emptyStream: true}
 		}
 		var chunk streamChunk
 		if json.Unmarshal(payload, &chunk) != nil {
+			log.Printf("debug: proxy/upstream_stream: dispatch: failed to parse JSON")
 			return nil
 		}
 		if chunk.Error != nil {
+			log.Printf("debug: proxy/upstream_stream: dispatch: error in stream")
 			return &Response{StatusCode: streamErrorStatus(chunk.Error), Header: header, Body: append([]byte(nil), payload...)}
 		}
 		if usedModel == "" {
 			usedModel = chunk.Model
+			log.Printf("debug: proxy/upstream_stream: dispatch: used_model=%s", usedModel)
 		}
 		if chunk.hasContent() {
+			log.Printf("debug: proxy/upstream_stream: dispatch: has content -> commit")
 			return commit()
 		}
 		if progress != nil && chunk.hasReasoning() {
+			log.Printf("debug: proxy/upstream_stream: dispatch: has reasoning -> progress callback")
 			progress()
 		}
 		return nil
@@ -206,6 +214,7 @@ func (c streamChunk) hasReasoning() bool {
 // flushing as bytes arrive. Once the first byte is written the status is
 // final; an upstream failure after that can only end the stream.
 func writeUpstreamStream(w http.ResponseWriter, resp *Response) {
+	log.Printf("debug: proxy/upstream_stream: writeUpstreamStream: used_model=%s prefix_size=%d", resp.UsedModel, len(resp.stream.prefix))
 	s := resp.stream
 	defer s.Close()
 
@@ -227,6 +236,7 @@ func writeUpstreamStream(w http.ResponseWriter, resp *Response) {
 	var end streamEnd
 	end.observe(s.prefix)
 	if _, err := w.Write(s.prefix); err != nil {
+		log.Printf("debug: proxy/upstream_stream: writeUpstreamStream: failed to write prefix: %v", err)
 		return
 	}
 	flush()
@@ -236,6 +246,7 @@ func writeUpstreamStream(w http.ResponseWriter, resp *Response) {
 		if n > 0 {
 			end.observe(buf[:n])
 			if _, werr := w.Write(buf[:n]); werr != nil {
+				log.Printf("debug: proxy/upstream_stream: writeUpstreamStream: client write error: %v", werr)
 				return // client went away; Close cancels the upstream call
 			}
 			flush()
@@ -248,6 +259,7 @@ func writeUpstreamStream(w http.ResponseWriter, resp *Response) {
 			// finish_reason). If the client is the one that left, this write
 			// fails harmlessly.
 			if err == io.EOF && end.complete() {
+				log.Printf("debug: proxy/upstream_stream: writeUpstreamStream: stream complete")
 				return
 			}
 			if err == io.EOF {
@@ -281,6 +293,7 @@ var (
 )
 
 func (e *streamEnd) observe(p []byte) {
+	log.Printf("debug: proxy/upstream_stream: streamEnd.observe: bytes=%d finished=%v done=%v", len(p), e.finished, e.done)
 	if len(p) == 0 {
 		return
 	}
@@ -305,6 +318,7 @@ func (e *streamEnd) observe(p []byte) {
 	}
 	t := bytes.TrimRight(e.tail[:e.tailLen], " \r\n")
 	e.done = bytes.HasSuffix(t, doneEvent)
+	log.Printf("debug: proxy/upstream_stream: streamEnd.observe: after observe finished=%v done=%v", e.finished, e.done)
 }
 
 func (e *streamEnd) complete() bool { return e.done || e.finished }

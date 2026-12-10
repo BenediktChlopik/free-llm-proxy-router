@@ -3,6 +3,7 @@ package ratelimit
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"time"
@@ -36,6 +37,7 @@ type ProviderUsage struct {
 // Minute and second windows are not worth persisting: they have expired by
 // the time the proxy restarts.
 func (g *GlobalTracker) Snapshot() *UsageSnapshot {
+	log.Printf("debug: ratelimit: Snapshot: %d trackers", len(g.trackers))
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	u := &UsageSnapshot{Providers: make(map[string]ProviderUsage)}
@@ -56,8 +58,10 @@ func (g *GlobalTracker) Snapshot() *UsageSnapshot {
 		t.mu.Unlock()
 		if len(pu.ModelDayCounts) > 0 {
 			u.Providers[id] = pu
+			log.Printf("debug: ratelimit: Snapshot: provider=%s models=%d", id, len(pu.ModelDayCounts))
 		}
 	}
+	log.Printf("debug: ratelimit: Snapshot: %d providers with data", len(u.Providers))
 	return u
 }
 
@@ -65,8 +69,10 @@ func (g *GlobalTracker) Snapshot() *UsageSnapshot {
 // already ended, so daily quotas keep counting across restarts.
 func (g *GlobalTracker) Restore(u *UsageSnapshot) {
 	if u == nil {
+		log.Printf("debug: ratelimit: Restore: snapshot is nil, skipping")
 		return
 	}
+	log.Printf("debug: ratelimit: Restore: %d providers in snapshot", len(u.Providers))
 	now := time.Now()
 	for id, pu := range u.Providers {
 		t := g.Provider(id)
@@ -78,9 +84,11 @@ func (g *GlobalTracker) Restore(u *UsageSnapshot) {
 			}
 			windowEnd := time.Unix(end, 0)
 			if count <= 0 || !windowEnd.After(now) {
+				log.Printf("debug: ratelimit: Restore: provider=%s model=%s count=%d window_end=%v skipping (expired or zero)", id, model, count, windowEnd)
 				continue
 			}
 			t.perModelDay[model] = &Window{Count: count, WindowEnd: windowEnd, Size: 24 * time.Hour}
+			log.Printf("debug: ratelimit: Restore: provider=%s model=%s count=%d window_end=%v restored", id, model, count, windowEnd)
 		}
 		t.mu.Unlock()
 	}
@@ -88,22 +96,27 @@ func (g *GlobalTracker) Restore(u *UsageSnapshot) {
 
 // LoadUsage reads a UsageSnapshot from the given path.
 func LoadUsage(path string) (*UsageSnapshot, error) {
+	log.Printf("debug: ratelimit: LoadUsage: path=%s", path)
 	data, err := os.ReadFile(expandHome(path))
 	if err != nil {
 		if os.IsNotExist(err) {
+			log.Printf("debug: ratelimit: LoadUsage: file not found, returning empty snapshot")
 			return &UsageSnapshot{Providers: make(map[string]ProviderUsage)}, nil
 		}
 		return nil, fmt.Errorf("reading usage %s: %w", path, err)
 	}
+	log.Printf("debug: ratelimit: LoadUsage: file size=%d bytes", len(data))
 	var u UsageSnapshot
 	if err := json.Unmarshal(data, &u); err != nil {
 		return nil, fmt.Errorf("parsing usage %s: %w", path, err)
 	}
+	log.Printf("debug: ratelimit: LoadUsage: loaded snapshot with %d providers", len(u.Providers))
 	return &u, nil
 }
 
 // SaveUsage atomically writes a UsageSnapshot to the given path.
 func SaveUsage(u *UsageSnapshot, path string) error {
+	log.Printf("debug: ratelimit: SaveUsage: path=%s providers=%d", path, len(u.Providers))
 	expanded := expandHome(path)
 	if err := os.MkdirAll(filepath.Dir(expanded), 0o755); err != nil {
 		return fmt.Errorf("creating usage dir: %w", err)
@@ -113,6 +126,7 @@ func SaveUsage(u *UsageSnapshot, path string) error {
 	if err != nil {
 		return fmt.Errorf("encoding usage: %w", err)
 	}
+	log.Printf("debug: ratelimit: SaveUsage: encoded size=%d bytes", len(data))
 	tmp := expanded + ".tmp"
 	if err := os.WriteFile(tmp, data, 0o644); err != nil {
 		return fmt.Errorf("writing usage tmp: %w", err)

@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -46,8 +47,10 @@ func (s *HuggingFaceScanner) ScanFreeModels(ctx context.Context, cfg config.Prov
 		filters = "pipeline_tag=text-generation&inference=warm&gated=false&limit=50"
 	}
 	url := hfHubBase + "?" + filters
+	log.Printf("debug: HuggingFaceScanner: scanning URL=%s filters=%s", url, filters)
 
 	apiKey := cfg.ResolvedAPIKey()
+	log.Printf("debug: HuggingFaceScanner: resolved api_key=%v", apiKey != "")
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -59,34 +62,44 @@ func (s *HuggingFaceScanner) ScanFreeModels(ctx context.Context, cfg config.Prov
 
 	resp, err := s.Client.Do(req)
 	if err != nil {
+		log.Printf("debug: HuggingFaceScanner: %s hub request error: %v", cfg.ID, err)
 		return nil, fmt.Errorf("hf hub request: %w", err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
+		log.Printf("debug: HuggingFaceScanner: %s reading response error: %v", cfg.ID, err)
 		return nil, fmt.Errorf("reading hf response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
+		log.Printf("debug: HuggingFaceScanner: %s hub status %d body=%s", cfg.ID, resp.StatusCode, string(body)[:200])
 		return nil, fmt.Errorf("hf hub: status %d: %s", resp.StatusCode, body)
 	}
 
+	log.Printf("debug: HuggingFaceScanner: %s response body size=%d first 200 chars=%s", cfg.ID, len(body), string(body)[:200])
+
 	var models []hfModel
 	if err := json.Unmarshal(body, &models); err != nil {
+		log.Printf("debug: HuggingFaceScanner: %s parsing error: %v", cfg.ID, err)
 		return nil, fmt.Errorf("parsing hf models: %w", err)
 	}
 
+	log.Printf("debug: HuggingFaceScanner: %s parsed %d models", cfg.ID, len(models))
+
 	var entries []catalog.CatalogEntry
-	for _, m := range models {
+	for i, m := range models {
 		id := m.ModelID
 		if id == "" {
 			id = m.ID
 		}
 		if id == "" || m.Gated {
+			log.Printf("debug: HuggingFaceScanner: %s model[%d] gated or empty id skipped", cfg.ID, i)
 			continue
 		}
 		// Only include models that support the chat completions endpoint
 		if !hasTextGenTag(m.Tags) && m.PipelineTag != "text-generation" {
+			log.Printf("debug: HuggingFaceScanner: %s model %s no text-generation tag skipped", cfg.ID, id)
 			continue
 		}
 
@@ -101,7 +114,9 @@ func (s *HuggingFaceScanner) ScanFreeModels(ctx context.Context, cfg config.Prov
 				"pipeline_tag": m.PipelineTag,
 			},
 		})
+		log.Printf("debug: HuggingFaceScanner: %s added entry: provider=%s model=%s", cfg.ID, cfg.ID, id)
 	}
+	log.Printf("debug: HuggingFaceScanner: %s total entries=%d", cfg.ID, len(entries))
 	return entries, nil
 }
 

@@ -75,6 +75,11 @@ type Response struct {
 	// nothing better answered; it must not be cached.
 	Truncated bool
 
+	// Attempts is the number of upstream calls made for this request.
+	Attempts int
+	// TriedModels lists the provider/model pairs that were attempted.
+	TriedModels []string
+
 	// stream is set when the provider answered with SSE and content is
 	// flowing; Body is then unused and the caller must write or Close it.
 	stream *upstreamStream
@@ -142,6 +147,23 @@ func (fc *FallbackChain) execute(ctx context.Context, req Request) (*Response, e
 	}
 	est := stratReq.EstimatedPromptTokens
 
+	// Log initial request details
+	strategyName := "unknown"
+	if fc.Strategy != nil {
+		strategyName = fc.Strategy.Name()
+	}
+	log.Printf("fallback: request strategy=%s estimated_prompt_tokens=%d max_tokens=%d stream=%v candidates=%d has_tools=%v",
+		strategyName, est, req.MaxTokens, req.Stream, len(freeEntries), stratReq.HasTools)
+	if logDebug(fc.Cfg.Proxy.LogLevel) {
+		log.Printf("debug: fallback: request details: model=%q messages=%d estimated_prompt_tokens=%d max_tokens=%d stream=%v",
+			req.Model, len(req.Messages), est, req.MaxTokens, req.Stream)
+		for i, m := range req.Messages {
+			role, _ := m["role"].(string)
+			content, _ := m["content"].(string)
+			log.Printf("debug: fallback: message[%d]: role=%s content_len=%d", i, role, len(content))
+		}
+	}
+
 	// Filters drop models that cannot serve the request before ranking. If
 	// none is left, only the openrouter/free router below can still answer.
 	candidates := fc.Filters.Apply(stratReq, freeEntries)
@@ -151,6 +173,18 @@ func (fc *FallbackChain) execute(ctx context.Context, req Request) (*Response, e
 	}
 
 	ranked := fc.Strategy.Rank(stratReq, candidates, nil)
+	log.Printf("debug: fallback: ranked %d candidates:", len(ranked))
+	for i, r := range ranked {
+		log.Printf("debug: fallback:   rank[%d] provider=%s model=%s score=%.4f", i, r.ProviderID, r.ModelID, r.Score)
+		if logDebug(fc.Cfg.Proxy.LogLevel) {
+			entry := fc.Catalog.Find(r.ProviderID, r.ModelID)
+			if entry != nil {
+				params := entry.ParamScale()
+				log.Printf("debug: fallback:   rank[%d] details: provider=%s model=%s score=%.4f tier_type=%s context_window=%d params=%.1fB",
+					i, r.ProviderID, r.ModelID, r.Score, entry.TierType, entry.ContextWindow, params.Billions)
+			}
+		}
+	}
 	maxAttempts := fc.Cfg.Fallback.MaxAttempts
 	if maxAttempts < 0 {
 		maxAttempts = 5
@@ -172,10 +206,13 @@ func (fc *FallbackChain) execute(ctx context.Context, req Request) (*Response, e
 	if maxPerProvider <= 0 {
 		maxPerProvider = len(ranked) + 1 // unlimited: walk every ranked model
 	}
+	log.Printf("debug: fallback: max_attempts=%d max_per_provider=%d", maxAttempts, maxPerProvider)
+	log.Printf("debug: fallback: effective max_per_provider=%d", maxPerProvider)
 	attempts := 0
 	openRouterTried := false
 	failedProviders := make(map[string]bool)
 	providerTries := make(map[string]int)
+	var triedModels []string // track models that have been attempted
 	var lastTruncated *Response // empty finish_reason=length reply, used only if nothing better answers
 	// If every upstream call rejected the request itself (400/413/422), the
 	// client gets that rejection, not a retryable 503: retrying cannot help.
@@ -189,31 +226,38 @@ func (fc *FallbackChain) execute(ctx context.Context, req Request) (*Response, e
 	noteFailure := func(providerID string, res attemptResult) {
 		if res.calls == 0 {
 			skipped = true // cooldown, local quota, every key rejected
+			log.Printf("debug: fallback: noteFailure: provider=%s skipped (calls=0)", providerID)
 			return
 		}
 		if isRequestRejection(res.resp) {
 			lastRejection = res.resp
 			rejectedBy[providerID] = true
+			log.Printf("debug: fallback: noteFailure: provider=%s request rejection", providerID)
 		} else {
 			otherFailures = true
+			log.Printf("debug: fallback: noteFailure: provider=%s other failure", providerID)
 		}
 	}
 	for _, r := range ranked {
 		if maxAttempts > 0 && attempts >= maxAttempts {
+			log.Printf("debug: fallback: max_attempts (%d) reached — stopping", maxAttempts)
 			break
 		}
 		if failedProviders[r.ProviderID] {
+			log.Printf("debug: fallback: skipping provider %s — already failed", r.ProviderID)
 			continue
 		}
 		modelID := r.ModelID
 		body := (map[string]any)(nil)
 		if r.ProviderID == "openrouter" {
 			if openRouterTried {
+				log.Printf("debug: fallback: skipping openrouter — already tried")
 				continue
 			}
 			openRouterTried = true
 			orModels := fc.availableModels("openrouter", ranked)
 			if len(orModels) == 0 {
+				log.Printf("debug: fallback: openrouter has no available models — skipping")
 				continue
 			}
 			// Provider: OpenRouter
@@ -221,16 +265,20 @@ func (fc *FallbackChain) execute(ctx context.Context, req Request) (*Response, e
 			// (400 "'models' array must have 3 items or fewer").
 			// Last verified: 2026-11-20
 			if len(orModels) > openRouterModelsArrayLimit {
+				log.Printf("debug: fallback: openrouter models[] truncated from %d to %d", len(orModels), openRouterModelsArrayLimit)
 				orModels = orModels[:openRouterModelsArrayLimit]
 			}
 			modelID = orModels[0]
 			body = fc.buildBody("openrouter", req.Raw, modelID)
 			body["models"] = orModels
+			log.Printf("debug: fallback: openrouter native fallback: models=%v", orModels)
 		} else {
 			body = fc.buildBody(r.ProviderID, req.Raw, modelID)
 		}
 
-		res := fc.attempt(ctx, r.ProviderID, modelID, body, est)
+		log.Printf("debug: fallback: attempt #%d provider=%s model=%s", attempts+1, r.ProviderID, modelID)
+		res := fc.attempt(ctx, r.ProviderID, modelID, body, est, triedModels)
+		triedModels = append(triedModels, fmt.Sprintf("%s/%s", r.ProviderID, modelID))
 		attempts += res.calls
 		if res.err != nil {
 			return nil, res.err // request deadline or client gone
@@ -240,52 +288,77 @@ func (fc *FallbackChain) execute(ctx context.Context, req Request) (*Response, e
 		}
 		switch res.outcome {
 		case outSuccess:
+			res.resp.Attempts = attempts
+			res.resp.TriedModels = triedModels
+			log.Printf("debug: fallback: attempt #%d SUCCESS provider=%s model=%s status=%d",
+				attempts, r.ProviderID, modelID, respStatusCode(res.resp))
 			return res.resp, nil
 		case outSkipModel:
+			log.Printf("debug: fallback: attempt #%d SKIP_MODEL provider=%s model=%s", attempts+1, r.ProviderID, modelID)
 			continue
 		case outSkipProvider, outProviderFail:
+			log.Printf("debug: fallback: attempt #%d SKIP_PROVIDER provider=%s model=%s outcome=%v",
+				attempts+1, r.ProviderID, modelID, res.outcome)
 			failedProviders[r.ProviderID] = true
 			continue
 		case outEmpty:
 			if isEmptyTruncated(res.resp.Body) {
 				lastTruncated = res.resp
+				log.Printf("debug: fallback: attempt #%d EMPTY_TRUNCATED provider=%s model=%s", attempts+1, r.ProviderID, modelID)
 			}
 		}
 		// outModelFail / outEmpty: the provider is fine, try its next model.
 		providerTries[r.ProviderID]++
+		log.Printf("debug: fallback: attempt #%d result provider=%s model=%s outcome=%v provider_tries=%d max_per_provider=%d",
+			attempts+1, r.ProviderID, modelID, res.outcome, providerTries[r.ProviderID], maxPerProvider)
 		if r.ProviderID == "openrouter" || providerTries[r.ProviderID] >= maxPerProvider {
+			log.Printf("debug: fallback: marking provider %s as failed (provider_tries=%d >= max_per_provider=%d)",
+				r.ProviderID, providerTries[r.ProviderID], maxPerProvider)
 			failedProviders[r.ProviderID] = true
 		}
 	}
 
 	// Ultimate fallback: OpenRouter's free router picks any free model. It
 	// runs even after maxAttempts, as the one designed last resort.
-	//
-	// The filters judge it like any model. It has no context window or
-	// supported_parameters, so it runs only where the filters keep unknowns.
+	log.Printf("debug: fallback: attempting openrouter/free ultimate fallback")
 	if fc.findProvider("openrouter") != nil && !failedProviders["openrouter"] &&
 		fc.Filters.Keeps(stratReq, openRouterFreeEntry) {
+		if logDebug(fc.Cfg.Proxy.LogLevel) {
+			log.Printf("debug: fallback: trying openrouter/free ultimate fallback")
+		}
 		log.Printf("fallback: trying openrouter/free ultimate fallback")
 		body := OpenRouterFreeRouterRequest(fc.buildBody("openrouter", req.Raw, "openrouter/free"))
 		if stratReq.HasTools && len(fc.Filters) > 0 {
 			requireParameters(body)
 		}
-		res := fc.attempt(ctx, "openrouter", "openrouter/free", body, est)
+		res := fc.attempt(ctx, "openrouter", "openrouter/free", body, est, triedModels)
+		triedModels = append(triedModels, "openrouter/openrouter/free")
 		attempts += res.calls
 		if res.err != nil {
 			return nil, res.err
 		}
 		if res.outcome == outSuccess {
+			res.resp.Attempts = attempts
+			res.resp.TriedModels = triedModels
+			log.Printf("debug: fallback: openrouter/free ultimate fallback SUCCESS after %d attempts", attempts)
 			return res.resp, nil
 		}
 		noteFailure("openrouter", res)
+		log.Printf("debug: fallback: openrouter/free ultimate fallback failed outcome=%v", res.outcome)
 	}
 
+	if logDebug(fc.Cfg.Proxy.LogLevel) {
+		log.Printf("debug: fallback: exhausted all candidates — attempts=%d tried=%v", attempts, triedModels)
+	}
 	if lastTruncated != nil {
 		lastTruncated.Truncated = true
+		lastTruncated.Attempts = attempts
+		lastTruncated.TriedModels = triedModels
 		return lastTruncated, nil
 	}
 	if lastRejection != nil && !otherFailures && (!skipped || len(rejectedBy) >= 2) {
+		lastRejection.Attempts = attempts
+		lastRejection.TriedModels = triedModels
 		return lastRejection, nil
 	}
 	if filteredOut {
@@ -357,9 +430,38 @@ func cooldownKey(providerID, modelID string, slot, numKeys int) string {
 //
 // A 429 cools down only the key slot that hit it, so the same model is tried
 // again right away on the next free key slot.
-func (fc *FallbackChain) attempt(ctx context.Context, providerID, modelID string, body map[string]any, estTokens int) attemptResult {
+func (fc *FallbackChain) attempt(ctx context.Context, providerID, modelID string, body map[string]any, estTokens int, triedModels []string) attemptResult {
+	// Find catalog entry for model details
+	var entry *catalog.CatalogEntry
+	if fc.Catalog != nil {
+		entry = fc.Catalog.Find(providerID, modelID)
+	}
+
+	// Log model attempt details
+	modelSize := "unknown"
+	maxContextWindow := "unknown"
+	if entry != nil {
+		params := entry.ParamScale()
+		if params.Billions > 0 {
+			modelSize = fmt.Sprintf("%.1fB", params.Billions)
+		}
+		if entry.ContextWindow > 0 {
+			maxContextWindow = fmt.Sprintf("%d", entry.ContextWindow)
+		}
+	}
+	log.Printf("fallback: trying model provider=%s model=%s size=%s max_context_window=%s estimated_prompt_tokens=%d previous_tries=%v",
+		providerID, modelID, modelSize, maxContextWindow, estTokens, triedModels)
+
+	if logDebug(fc.Cfg.Proxy.LogLevel) {
+		log.Printf("debug: fallback: attempt provider=%s model=%s size=%s context_window=%s est_tokens=%d tried=%v",
+			providerID, modelID, modelSize, maxContextWindow, estTokens, triedModels)
+	}
+
 	providerCfg := fc.findProvider(providerID)
 	if providerCfg == nil {
+		if logDebug(fc.Cfg.Proxy.LogLevel) {
+			log.Printf("debug: fallback: provider %s not found — skipping", providerID)
+		}
 		return attemptResult{outcome: outSkipProvider}
 	}
 	if fc.RateLimiter.IsOnCooldown(providerID) {
@@ -383,6 +485,9 @@ func (fc *FallbackChain) attempt(ctx context.Context, providerID, modelID string
 		slot := i // fill keys in order; a slot on cooldown is skipped without a call
 		if fc.RateLimiter.IsOnCooldown(cooldownKey(providerID, modelID, slot, len(keys))) ||
 			fc.RateLimiter.IsOnCooldown(authCooldownKey(providerID, slot, len(keys))) {
+			if logDebug(fc.Cfg.Proxy.LogLevel) {
+				log.Printf("debug: fallback: %s/%s key slot %d on cooldown — skipping", providerID, modelID, slot+1)
+			}
 			continue
 		}
 		triedSlot = true
@@ -391,6 +496,9 @@ func (fc *FallbackChain) attempt(ctx context.Context, providerID, modelID string
 			// Always send the chosen key, so a config with only KEY_2 set works.
 			callCfg.APIKey = keys[slot]
 			callCfg.APIKeyEnv = ""
+		}
+		if logDebug(fc.Cfg.Proxy.LogLevel) {
+			log.Printf("debug: fallback: calling provider=%s model=%s key_slot=%d", providerID, modelID, slot+1)
 		}
 		res := fc.callOnce(ctx, callCfg, providerID, modelID, body, estTokens)
 		calls += res.calls
@@ -404,6 +512,10 @@ func (fc *FallbackChain) attempt(ctx context.Context, providerID, modelID string
 			continue
 		}
 		if res.outcome != outModelFail || res.resp == nil || res.resp.StatusCode != http.StatusTooManyRequests {
+			if logDebug(fc.Cfg.Proxy.LogLevel) {
+				log.Printf("debug: fallback: provider=%s model=%s outcome=%v status=%d calls=%d",
+					providerID, modelID, res.outcome, respStatusCode(res.resp), calls)
+			}
 			return res
 		}
 		// 429: cool down this key slot only and try the next one.
@@ -426,7 +538,7 @@ func (fc *FallbackChain) attempt(ctx context.Context, providerID, modelID string
 // allKeysRejected reports whether every key slot of a provider is cooling down
 // after a 401/403, so the provider can be skipped without walking its models.
 func (fc *FallbackChain) allKeysRejected(providerID string, numSlots, numKeys int) bool {
-	for slot := 0; slot < numSlots; slot++ {
+	for slot := range numSlots {
 		if !fc.RateLimiter.IsOnCooldown(authCooldownKey(providerID, slot, numKeys)) {
 			return false
 		}
@@ -477,11 +589,17 @@ func (fc *FallbackChain) cooldown429(providerID, modelID string, slot, numKeys i
 // Provider-specific steps come from quirksFor; the failure handling from
 // classifyFailure.
 func (fc *FallbackChain) callOnce(ctx context.Context, callCfg config.ProviderConfig, providerID, modelID string, body map[string]any, estTokens int) attemptResult {
+	if logDebug(fc.Cfg.Proxy.LogLevel) {
+		log.Printf("debug: fallback: callOnce provider=%s model=%s est_tokens=%d", providerID, modelID, estTokens)
+	}
 	q := quirksFor(providerID)
 	keepReservation := false
 	if q.admit != nil {
 		release, skip := q.admit(ctx, fc.quirkEnv(), modelID, estTokens)
 		if skip != nil {
+			if logDebug(fc.Cfg.Proxy.LogLevel) {
+				log.Printf("debug: fallback: callOnce provider=%s model=%s skipped by admit", providerID, modelID)
+			}
 			return *skip
 		}
 		if release != nil {
@@ -526,6 +644,10 @@ func (fc *FallbackChain) callOnce(ctx context.Context, callCfg config.ProviderCo
 			return attemptResult{resp: resp, outcome: outEmpty, calls: calls}
 		}
 		fc.ReliabilityTracker.Record(providerID, true)
+		if logDebug(fc.Cfg.Proxy.LogLevel) {
+			log.Printf("debug: fallback: callOnce provider=%s model=%s outcome=success status=%d calls=%d",
+				providerID, modelID, resp.StatusCode, calls)
+		}
 		return attemptResult{resp: resp, outcome: outSuccess, calls: calls}
 	}
 
@@ -544,10 +666,20 @@ func (fc *FallbackChain) callOnce(ctx context.Context, callCfg config.ProviderCo
 		// A 429 is logged by cooldown429 once its cooldown is known.
 		log.Printf("fallback: %s/%s %s%s", providerID, modelID, v.reason, upstreamErrSnippet(resp, err))
 	}
+	if logDebug(fc.Cfg.Proxy.LogLevel) {
+		log.Printf("debug: fallback: callOnce provider=%s model=%s outcome=%v status=%d reason=%s calls=%d",
+			providerID, modelID, v.outcome, respStatusCode(resp), v.reason, calls)
+	}
 	return attemptResult{resp: resp, outcome: v.outcome, calls: calls}
 }
 
 func (fc *FallbackChain) callProvider(ctx context.Context, cfg config.ProviderConfig, body map[string]any) (*Response, error) {
+	if logDebug(fc.Cfg.Proxy.LogLevel) {
+		model, _ := body["model"].(string)
+		stream, _ := body["stream"].(bool)
+		log.Printf("debug: fallback: callProvider provider=%s model=%s stream=%v endpoint=%s",
+			cfg.ID, model, stream, strings.TrimRight(cfg.BaseURL, "/")+"/chat/completions")
+	}
 	// The provider timeout bounds a buffered answer, and a stream only up to
 	// its first content chunk: once tokens flow, a long answer from a slow
 	// model may take longer, and the request deadline bounds it instead.
@@ -628,7 +760,14 @@ func (fc *FallbackChain) callProvider(ctx context.Context, cfg config.ProviderCo
 
 	resp, err := fc.HTTPClient.Do(req)
 	if err != nil {
+		if logDebug(fc.Cfg.Proxy.LogLevel) {
+			log.Printf("debug: fallback: callProvider provider=%s upstream error: %v", cfg.ID, err)
+		}
 		return nil, withCause(err)
+	}
+	if logDebug(fc.Cfg.Proxy.LogLevel) {
+		log.Printf("debug: fallback: callProvider provider=%s upstream status=%d content_type=%s",
+			cfg.ID, resp.StatusCode, resp.Header.Get("Content-Type"))
 	}
 	defer func() {
 		if !committed {
@@ -660,6 +799,9 @@ func (fc *FallbackChain) callProvider(ctx context.Context, cfg config.ProviderCo
 		// A chat answer this large is not one the proxy should hold in
 		// memory on a 512 MB board; the chain moves on to the next provider.
 		return nil, fmt.Errorf("response exceeds %d MB", maxResponseBytes>>20)
+	}
+	if logDebug(fc.Cfg.Proxy.LogLevel) {
+		log.Printf("debug: fallback: callProvider provider=%s response body_size=%d", cfg.ID, len(respBody))
 	}
 
 	if cfg.ID == "gemini" && resp.StatusCode == http.StatusOK {
@@ -807,6 +949,14 @@ const (
 	// serverErrorCooldown applies to a model after a 5xx.
 	serverErrorCooldown = 30 * time.Second
 )
+
+// respStatusCode returns the HTTP status code of a response, or 0 if nil.
+func respStatusCode(resp *Response) int {
+	if resp == nil {
+		return 0
+	}
+	return resp.StatusCode
+}
 
 // upstreamErrSnippet returns a short " (...)" suffix describing why an upstream
 // call failed, for logging. It never includes request data or API keys.

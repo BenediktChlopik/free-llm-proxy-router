@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"time"
@@ -25,6 +26,9 @@ var (
 )
 
 func main() {
+	// Verbose logging: include file:line info in every log line.
+	log.SetFlags(log.LstdFlags | log.Lshortfile)
+
 	root := &cobra.Command{
 		Use:   "free-llm-bench",
 		Short: "Run benchmarks across all strategies and free models",

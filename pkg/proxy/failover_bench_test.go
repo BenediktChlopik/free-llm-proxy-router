@@ -33,7 +33,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"runtime"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -183,7 +183,7 @@ func streamTTFT(client *http.Client, url string) failoverSample {
 	return failoverSample{ok: ok, ttft: ttft}
 }
 
-func runFailoverRow(t *testing.T, mode, scenario string, url string, n, conc int, alphaHits *atomic.Int64) failoverRow {
+func runFailoverRow(_ *testing.T, mode, scenario string, url string, n, conc int, alphaHits *atomic.Int64) failoverRow {
 	client := &http.Client{
 		Timeout:   60 * time.Second,
 		Transport: &http.Transport{MaxIdleConnsPerHost: conc, MaxConnsPerHost: conc},
@@ -239,7 +239,7 @@ func runFailoverRow(t *testing.T, mode, scenario string, url string, n, conc int
 		}
 	}
 	if len(ttfts) > 0 {
-		sort.Slice(ttfts, func(i, j int) bool { return ttfts[i] < ttfts[j] })
+		slices.Sort(ttfts)
 		pct := func(p float64) time.Duration { return ttfts[int(p*float64(len(ttfts)-1)+0.5)] }
 		row.p50, row.p95, row.p99, row.max = pct(0.50), pct(0.95), pct(0.99), ttfts[len(ttfts)-1]
 	}

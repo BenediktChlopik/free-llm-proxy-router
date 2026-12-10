@@ -150,7 +150,7 @@ func TestFallbackChain_ConcurrentFailuresDoNotRaceOnCatalog(t *testing.T) {
 	fc, _, cat := newTestChain(srv.URL, "testprovider", "test-model")
 	req := Request{Model: "test-model", Messages: []map[string]any{{"role": "user", "content": "hi"}}}
 	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
+	for range 8 {
 		wg.Add(2)
 		go func() { defer wg.Done(); _, _ = fc.Execute(context.Background(), req) }()
 		go func() { defer wg.Done(); _ = cat.FreeEntries() }()
@@ -322,7 +322,7 @@ func TestFallbackChain_ExhaustiveWalkTriesEveryReadyModel(t *testing.T) {
 	fc.Cfg.Fallback.MaxAttempts = 100
 	fc.Cfg.Fallback.MaxModelsPerProvider = 0 // unlimited
 	var ranked listStrategy
-	for i := 0; i < 6; i++ {
+	for i := range 6 {
 		ranked = append(ranked, strategy.RankedEntry{ProviderID: "gemini", ModelID: fmt.Sprintf("m%d", i)})
 	}
 	fc.Strategy = ranked
@@ -380,7 +380,7 @@ func TestFallbackChain_OpenRouterModelsArrayCappedAtThree(t *testing.T) {
 	fc, _, _ := newTestChain(srv.URL, "openrouter", "m0")
 	fc.Cfg.Fallback.MaxAttempts = 50
 	var ranked listStrategy
-	for i := 0; i < 5; i++ {
+	for i := range 5 {
 		ranked = append(ranked, strategy.RankedEntry{ProviderID: "openrouter", ModelID: fmt.Sprintf("m%d", i)})
 	}
 	fc.Strategy = ranked
@@ -548,11 +548,11 @@ func TestFallbackChain_ModelErrorsDoNotCoolDownProvider(t *testing.T) {
 	fc, rl, _ := newTestChain(srv.URL, "gemini", "m0")
 	fc.Cfg.Fallback.MaxAttempts = 20
 	var ranked listStrategy
-	for i := 0; i < 12; i++ {
+	for i := range 12 {
 		ranked = append(ranked, strategy.RankedEntry{ProviderID: "gemini", ModelID: fmt.Sprintf("m%d", i)})
 	}
 	fc.Strategy = ranked
-	for i := 0; i < 4; i++ {
+	for range 4 {
 		_, _ = fc.Execute(context.Background(), Request{Messages: []map[string]any{{"role": "user", "content": "hi"}}})
 	}
 	if rl.IsOnCooldown("gemini") {
@@ -660,7 +660,7 @@ func TestFallbackChain_SuccessIsCountedInDailyUsage(t *testing.T) {
 	defer srv.Close()
 
 	fc, rl, _ := newTestChain(srv.URL, "testprovider", "test-model")
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		if _, err := fc.Execute(context.Background(), Request{Messages: []map[string]any{{"role": "user", "content": "hi"}}}); err != nil {
 			t.Fatal(err)
 		}
@@ -746,7 +746,7 @@ func TestFallbackChain_MaxAttempts(t *testing.T) {
 			fc.Cfg.Fallback.MaxAttempts = tc.max
 			var ranked listStrategy
 			fc.Cfg.Providers = nil
-			for i := 0; i < providers; i++ {
+			for i := range providers {
 				id, model := fmt.Sprintf("p%d", i), "m"
 				if i == providers-1 {
 					model = "last"

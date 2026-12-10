@@ -204,7 +204,9 @@ func (s *Server) Start(ctx context.Context) error {
 	})
 
 	var handler http.Handler = mux
-	if logRequests(cfg.Proxy.LogLevel) {
+	if logDebug(cfg.Proxy.LogLevel) {
+		handler = debugLoggingMiddleware(handler)
+	} else if logRequests(cfg.Proxy.LogLevel) {
 		handler = loggingMiddleware(handler)
 	}
 	handler = recoveryMiddleware(handler)
@@ -219,6 +221,32 @@ func (s *Server) Start(ctx context.Context) error {
 	}
 
 	log.Printf("free-llm-proxy listening on %s (strategy: %s)", s.httpServer.Addr, cfg.Proxy.Strategy)
+	if logDebug(cfg.Proxy.LogLevel) {
+		log.Printf("debug: proxy config: host=%s port=%d auth_token_set=%v cache_ttl=%d log_level=%s strategy=%s",
+			cfg.Proxy.Host, cfg.Proxy.Port, cfg.Proxy.AuthToken != "", cfg.Proxy.CacheTTL, cfg.Proxy.LogLevel, cfg.Proxy.Strategy)
+		log.Printf("debug: fallback config: retry_on_429=%v retry_on_5xx=%v max_attempts=%d max_models_per_provider=%d request_timeout=%v first_token_timeout=%v",
+			cfg.Fallback.RetryOn429, cfg.Fallback.RetryOn5xx, cfg.Fallback.MaxAttempts, cfg.Fallback.MaxModelsPerProvider, cfg.Fallback.RequestTimeout, cfg.Fallback.FirstTokenTimeout)
+		log.Printf("debug: catalog config: path=%s enriched_path=%s max_age_hours=%d auto_scan_on_start=%v",
+			cfg.Catalog.Path, cfg.Catalog.EnrichedPath, cfg.Catalog.MaxAgeHours, cfg.Catalog.AutoScanOnStart)
+		log.Printf("debug: providers configured: %d", len(cfg.Providers))
+		for _, p := range cfg.Providers {
+			log.Printf("debug: provider: id=%s name=%s base_url=%s enabled=%v priority=%d timeout=%s tier_type=%s api_key_env=%s",
+				p.ID, p.Name, p.BaseURL, p.Enabled, p.Priority, p.Timeout, p.TierType, p.APIKeyEnv)
+		}
+		log.Printf("debug: agent profiles configured: %d", len(cfg.Proxy.Agents))
+		for name, profile := range cfg.Proxy.Agents {
+			log.Printf("debug: agent profile: name=%s strategy=%q model=%q defaults=%v overrides=%v",
+				name, profile.Strategy, profile.Model, profile.Defaults, profile.Overrides)
+		}
+		log.Printf("debug: filters configured: %d", len(cfg.Proxy.Filters))
+		for _, f := range cfg.Proxy.Filters {
+			log.Printf("debug: filter: name=%s settings=%v", f.Name, f.Settings)
+		}
+		log.Printf("debug: strategy overrides configured: %d", len(cfg.Proxy.StrategyOverrides))
+		for name, overrides := range cfg.Proxy.StrategyOverrides {
+			log.Printf("debug: strategy override: strategy=%s overrides=%v", name, overrides)
+		}
+	}
 	if cfg.Proxy.AuthToken == "" && !isLoopbackHost(cfg.Proxy.Host) {
 		log.Printf("warning: listening on %q without proxy.auth_token (--allow-no-auth) — anyone who can reach this port can spend your provider quotas", cfg.Proxy.Host)
 	}
@@ -277,6 +305,11 @@ func logRequests(level string) bool {
 	return true
 }
 
+// logDebug reports whether proxy.log_level is set to "debug" for verbose debug logging.
+func logDebug(level string) bool {
+	return strings.ToLower(level) == "debug"
+}
+
 // isLoopbackHost reports whether a listen host only accepts local connections.
 func isLoopbackHost(host string) bool {
 	if host == "localhost" {
@@ -293,7 +326,13 @@ const maxRequestBodyBytes = 16 << 20
 
 // handleChatCompletions is the main OpenAI-compat chat endpoint.
 func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
+	cfg := s.config()
+	if cfg != nil && logDebug(cfg.Proxy.LogLevel) {
+		log.Printf("debug: chat request: method=%s path=%s remote=%s content_length=%d headers=%v",
+			r.Method, r.URL.Path, r.RemoteAddr, r.ContentLength, filterHeaders(r.Header))
+	}
 	if r.Method != http.MethodPost {
+		log.Printf("debug: chat request rejected: method=%s not allowed", r.Method)
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "method not allowed")
 		return
 	}
@@ -302,10 +341,12 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
+			log.Printf("debug: chat request rejected: body too large (>%d MB)", maxRequestBodyBytes>>20)
 			writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large",
 				fmt.Sprintf("request body exceeds %d MB", maxRequestBodyBytes>>20))
 			return
 		}
+		log.Printf("debug: chat request rejected: failed to read body: %v", err)
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_body", "failed to read request body")
 		return
 	}
@@ -313,8 +354,22 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	var raw map[string]any
 	if err := json.Unmarshal(body, &raw); err != nil {
+		if cfg != nil && logDebug(cfg.Proxy.LogLevel) {
+			log.Printf("debug: chat request rejected: invalid JSON: %v", err)
+		}
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "request body is not valid JSON")
 		return
+	}
+
+	if cfg != nil && logDebug(cfg.Proxy.LogLevel) {
+		model, _ := raw["model"].(string)
+		stream, _ := raw["stream"].(bool)
+		keys := make([]string, 0, len(raw))
+		for k := range raw {
+			keys = append(keys, k)
+		}
+		log.Printf("debug: chat request parsed: model=%q stream=%v body_size=%d keys=%v",
+			model, stream, len(body), keys)
 	}
 
 	req := Request{Raw: raw}
@@ -327,7 +382,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	req.readFields()
 
 	conf := s.conf.Load() // one config + filters for the whole request
-	cfg := conf.cfg
+	cfg = conf.cfg
 	snap := s.catalog.Load()
 
 	// One deadline for the whole request: the direct route and the strategy
@@ -340,15 +395,22 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	// Resolve agent profile: if model field matches a named profile, apply defaults/overrides.
 	if profile, ok := cfg.Proxy.Agents[req.Model]; ok {
+		log.Printf("debug: agent profile matched: name=%s strategy=%q model=%q", req.Model, profile.Strategy, profile.Model)
 		// Apply defaults — only when client did not set the key.
 		for k, v := range profile.Defaults {
 			if _, already := raw[k]; !already {
 				raw[k] = v
+				if logDebug(s.config().Proxy.LogLevel) {
+					log.Printf("debug: agent profile %s: applied default %s=%v", req.Model, k, v)
+				}
 			}
 		}
 		// Apply overrides — always win over client values.
 		for k, v := range profile.Overrides {
 			raw[k] = v
+			if logDebug(s.config().Proxy.LogLevel) {
+				log.Printf("debug: agent profile %s: applied override %s=%v", req.Model, k, v)
+			}
 		}
 		// Re-read what defaults/overrides may have changed: a profile that
 		// sets stream or messages must change routing (SSE or buffered,
@@ -373,29 +435,46 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			raw["model"] = ""
 		}
 		log.Printf("agent profile resolved: model=%q strategy=%q", profile.Model, profile.Strategy)
+		if logDebug(s.config().Proxy.LogLevel) {
+			log.Printf("debug: agent profile %s: final model=%q stream=%v max_tokens=%d",
+				req.Model, req.Model, req.Stream, req.MaxTokens)
+		}
+	}
+
+	if logDebug(s.config().Proxy.LogLevel) {
+		log.Printf("debug: chat request routing: model=%q stream=%v max_tokens=%d estimated_prompt_tokens=%d",
+			req.Model, req.Stream, req.MaxTokens, estimateTokens(req.Messages))
 	}
 
 	// Check cache for non-streaming requests that ask for a repeatable answer.
 	useCache := !req.Stream && cacheable(raw)
+	log.Printf("debug: cache check: model=%q stream=%v use_cache=%v", req.Model, req.Stream, useCache)
 	if useCache {
 		if cached := s.cache.Get(raw); cached != nil {
+			log.Printf("debug: cache HIT for model=%q body_size=%d", req.Model, len(cached))
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("X-Cache", "HIT")
 			w.Write(cached)
 			return
 		}
+		log.Printf("debug: cache MISS for model=%q", req.Model)
 	}
 
 	// Route: model field may be a strategy name, a specific model ID, or "auto"/"".
+	log.Printf("debug: routing: model=%q stream=%v max_tokens=%d estimated_prompt_tokens=%d",
+		req.Model, req.Stream, req.MaxTokens, estimateTokens(req.Messages))
 	if req.Model != "" && req.Model != "auto" {
 		if _, errLookup := s.strategyReg.Get(req.Model); errLookup != nil {
+			log.Printf("debug: routing: model=%q is not a known strategy — serving as direct model", req.Model)
 			// Not a known strategy — treat as a specific model ID.
 			s.serveDirectModel(w, r, conf, snap, req, raw)
 			return
 		}
+		log.Printf("debug: routing: model=%q is a known strategy — executing strategy chain", req.Model)
 		// It is a named strategy — fall through to strategy chain.
 	}
 
+	log.Printf("debug: routing: model=%q — executing strategy chain with default strategy", req.Model)
 	s.executeStrategyChain(w, r, conf, snap, req, raw)
 }
 
@@ -425,6 +504,7 @@ func (r *Request) readFields() {
 func (s *Server) serveDirectModel(w http.ResponseWriter, r *http.Request, conf *configState, snap *catalogSnapshot, req Request, raw map[string]any) {
 	cfg := conf.cfg
 	cat := snap.cat
+	log.Printf("debug: serveDirectModel: model=%q remote=%s", req.Model, r.RemoteAddr)
 	// Parse optional "provider/model" prefix.
 	// Pass 1 (full exact match) handles IDs like "meta-llama/llama-3.3-70b-instruct:free"
 	// where "/" is part of the model ID. Pass 2 handles "groq/llama-3.3-70b-versatile".
@@ -449,19 +529,31 @@ func (s *Server) serveDirectModel(w http.ResponseWriter, r *http.Request, conf *
 
 	found := false
 	est := estimateTokens(req.Messages)
+	var triedModels []string
+	attempts := 0
+	log.Printf("debug: serveDirectModel: target_provider=%q target_model=%q est_tokens=%d", targetProvider, targetModel, est)
 	for _, e := range cat.Entries {
 		if !matchEntry(e, req.Model, targetProvider, targetModel) {
 			continue
 		}
 		found = true
+		log.Printf("debug: serveDirectModel: matched catalog entry: provider=%s model=%s tier_type=%s context_window=%d",
+			e.ProviderID, e.ModelID, e.TierType, e.ContextWindow)
 		// Same path as the strategy chain: cooldowns, key slots, quotas,
 		// buildBody (max_tokens_cap, service_tier) and accounting.
-		res := chain.attempt(r.Context(), e.ProviderID, e.ModelID, chain.buildBody(e.ProviderID, raw, e.ModelID), est)
+		res := chain.attempt(r.Context(), e.ProviderID, e.ModelID, chain.buildBody(e.ProviderID, raw, e.ModelID), est, triedModels)
+		triedModels = append(triedModels, fmt.Sprintf("%s/%s", e.ProviderID, e.ModelID))
+		attempts += res.calls
 		if res.err != nil {
 			break // request deadline or client gone; the chain below answers 503
 		}
 		if res.outcome == outSuccess {
 			resp := res.resp
+			resp.Attempts = attempts
+			resp.TriedModels = triedModels
+			logModelRequestSummary(req.Model, resp)
+			log.Printf("debug: serveDirectModel: success model=%s status=%d attempts=%d",
+				resp.UsedModel, resp.StatusCode, attempts)
 			if resp.stream != nil {
 				writeUpstreamStream(w, resp)
 				return
@@ -476,9 +568,12 @@ func (s *Server) serveDirectModel(w http.ResponseWriter, r *http.Request, conf *
 			w.Write(resp.Body)
 			return
 		}
+		log.Printf("debug: serveDirectModel: attempt failed provider=%s model=%s outcome=%v",
+			e.ProviderID, e.ModelID, res.outcome)
 		// Any other outcome — try the next catalog entry.
 	}
 	if !found {
+		logModelRequestSummary(req.Model, &Response{StatusCode: http.StatusNotFound, TriedModels: []string{"none"}, Attempts: 0})
 		writeError(w, http.StatusNotFound, "invalid_request_error", "model_not_found",
 			fmt.Sprintf("model %q not found in free catalog", req.Model))
 		return
@@ -493,9 +588,10 @@ func (s *Server) serveDirectModel(w http.ResponseWriter, r *http.Request, conf *
 // catalogHasModel reports whether a model ID ("model" or "provider/model") is
 // in the free catalog.
 func catalogHasModel(cat *catalog.Catalog, model string) bool {
-	targetProvider, targetModel := "", model
-	if idx := strings.IndexByte(model, '/'); idx >= 0 {
-		targetProvider, targetModel = model[:idx], model[idx+1:]
+	targetProvider, targetModel, _ := strings.Cut(model, "/")
+	if targetModel == "" {
+		targetModel = model
+		targetProvider = ""
 	}
 	for _, e := range cat.Entries {
 		if matchEntry(e, model, targetProvider, targetModel) {
@@ -531,10 +627,13 @@ func (s *Server) executeStrategyChain(w http.ResponseWriter, r *http.Request, co
 		}
 	}
 
+	log.Printf("debug: executeStrategyChain: strategy=%s model=%q stream=%v", stratName, req.Model, req.Stream)
+
 	strat, err := s.strategyReg.Get(stratName)
 	if err != nil {
 		log.Printf("unknown strategy %q, falling back to adaptive", stratName)
 		strat, _ = s.strategyReg.Get("adaptive")
+		log.Printf("debug: executeStrategyChain: fallback strategy=adaptive")
 	}
 
 	chain := &FallbackChain{
@@ -557,12 +656,12 @@ func (s *Server) executeStrategyChain(w http.ResponseWriter, r *http.Request, co
 	if errors.Is(err, strategy.ErrNoCandidates) {
 		// No model can take this request (too long, needs tools): a retry
 		// would fail the same way, so this is the client's 400, not a 503.
-		log.Printf("fallback chain: %v", err)
+		logModelRequestSummary(req.Model, &Response{StatusCode: http.StatusBadRequest, TriedModels: []string{"none"}, Attempts: 0})
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "no_model_fits_request", err.Error())
 		return
 	}
 	if err != nil {
-		log.Printf("fallback chain exhausted: %v", err)
+		logModelRequestSummary(req.Model, &Response{StatusCode: http.StatusServiceUnavailable, TriedModels: []string{"none"}, Attempts: 0})
 		// A retryable error, not a fake completion: SDKs retry 503s and honour
 		// Retry-After, whereas a 200 would be taken as a real answer.
 		w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(s.rateLimiter.EarliestRecovery())))
@@ -571,6 +670,12 @@ func (s *Server) executeStrategyChain(w http.ResponseWriter, r *http.Request, co
 			"All free providers are rate-limited or failing. Retry after the Retry-After interval.")
 		return
 	}
+
+	// Log a single summary line for this model request
+	logModelRequestSummary(req.Model, resp)
+
+	log.Printf("debug: executeStrategyChain: used_model=%q status=%d attempts=%d tried=%v",
+		resp.UsedModel, resp.StatusCode, resp.Attempts, resp.TriedModels)
 
 	if resp.stream != nil {
 		writeUpstreamStream(w, resp)
@@ -609,6 +714,26 @@ var upstreamOnlyHeaders = map[string]bool{
 	"Set-Cookie":        true,
 }
 
+// logModelRequestSummary logs a single summary line for a model request.
+func logModelRequestSummary(requestedModel string, resp *Response) {
+	model := resp.UsedModel
+	if model == "" {
+		model = "none"
+	}
+	status := "success"
+	if resp.StatusCode != http.StatusOK {
+		status = fmt.Sprintf("failed (HTTP %d)", resp.StatusCode)
+	} else if resp.Truncated {
+		status = "truncated"
+	}
+	tried := strings.Join(resp.TriedModels, ", ")
+	if tried == "" {
+		tried = "none"
+	}
+	log.Printf("model_request: requested=%q used=%s status=%s attempts=%d tried=[%s]",
+		requestedModel, model, status, resp.Attempts, tried)
+}
+
 // copyUpstreamHeaders forwards upstream response headers (rate-limit info,
 // request IDs) except framing, hop-by-hop and cookie headers.
 func copyUpstreamHeaders(dst, src http.Header) {
@@ -629,6 +754,7 @@ func copyUpstreamHeaders(dst, src http.Header) {
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	snap := s.catalog.Load()
 	cfg := s.config()
+	log.Printf("debug: handleModels: catalog loaded: %d free entries, %d total entries", len(snap.free), len(snap.cat.Entries))
 	type modelEntry struct {
 		ID      string `json:"id"`
 		Object  string `json:"object"`
@@ -666,8 +792,14 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	if snap != nil {
 		for _, e := range snap.free {
 			add(e.ModelID, e.ProviderID)
+			if logDebug(s.config().Proxy.LogLevel) {
+				log.Printf("debug: handleModels: catalog entry: provider=%s model=%s tier_type=%s context_window=%d",
+					e.ProviderID, e.ModelID, e.TierType, e.ContextWindow)
+			}
 		}
 	}
+
+	log.Printf("debug: handleModels: total models to serve: %d", len(models))
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{

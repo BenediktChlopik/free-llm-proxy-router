@@ -3,6 +3,8 @@ package proxy
 import (
 	"bytes"
 	"encoding/json"
+	"log"
+	"maps"
 	"sync"
 )
 
@@ -97,7 +99,9 @@ func (c *thoughtSignatureCache) get(id string) (sig string, ok bool) {
 // captured. Malformed bodies are ignored — capture must never break a
 // response it cannot parse.
 func captureGeminiThoughtSignatures(body []byte, cache *thoughtSignatureCache) int {
+	log.Printf("debug: proxy/gemini_signatures: captureGeminiThoughtSignatures: body_size=%d", len(body))
 	if cache == nil {
+		log.Printf("debug: proxy/gemini_signatures: captureGeminiThoughtSignatures: cache is nil")
 		return 0
 	}
 	// Most successful Gemini responses are plain text with no tool calls:
@@ -105,8 +109,10 @@ func captureGeminiThoughtSignatures(body []byte, cache *thoughtSignatureCache) i
 	// at all ("tool_calls" without a signature = unsigned siblings to record).
 	if !bytes.Contains(body, []byte("thought_signature")) &&
 		!bytes.Contains(body, []byte("tool_calls")) {
+		log.Printf("debug: proxy/gemini_signatures: captureGeminiThoughtSignatures: no thought_signature or tool_calls in body")
 		return 0
 	}
+	log.Printf("debug: proxy/gemini_signatures: captureGeminiThoughtSignatures: body contains thought_signature or tool_calls")
 	var parsed struct {
 		Choices []struct {
 			Message struct {
@@ -122,8 +128,10 @@ func captureGeminiThoughtSignatures(body []byte, cache *thoughtSignatureCache) i
 		} `json:"choices"`
 	}
 	if json.Unmarshal(body, &parsed) != nil {
+		log.Printf("debug: proxy/gemini_signatures: captureGeminiThoughtSignatures: failed to parse JSON")
 		return 0
 	}
+	log.Printf("debug: proxy/gemini_signatures: captureGeminiThoughtSignatures: parsed %d choices", len(parsed.Choices))
 	n := 0
 	for _, ch := range parsed.Choices {
 		for _, tc := range ch.Message.ToolCalls {
@@ -133,11 +141,14 @@ func captureGeminiThoughtSignatures(body []byte, cache *thoughtSignatureCache) i
 			if tc.ExtraContent.Google.ThoughtSignature != "" {
 				cache.set(tc.ID, tc.ExtraContent.Google.ThoughtSignature)
 				n++
+				log.Printf("debug: proxy/gemini_signatures: captureGeminiThoughtSignatures: captured signature for id=%s", tc.ID)
 			} else {
 				cache.set(tc.ID, "") // parallel sibling: replay unsigned
+				log.Printf("debug: proxy/gemini_signatures: captureGeminiThoughtSignatures: recorded unsigned sibling id=%s", tc.ID)
 			}
 		}
 	}
+	log.Printf("debug: proxy/gemini_signatures: captureGeminiThoughtSignatures: captured %d signatures", n)
 	return n
 }
 
@@ -154,10 +165,13 @@ func captureGeminiThoughtSignatures(body []byte, cache *thoughtSignatureCache) i
 // map stays clean for attempts against other providers. Returns the number of
 // cached and sentinel injections.
 func injectGeminiThoughtSignatures(body map[string]any, cache *thoughtSignatureCache) (fromCache, sentinel int) {
+	log.Printf("debug: proxy/gemini_signatures: injectGeminiThoughtSignatures: starting")
 	msgs, ok := body["messages"].([]any)
 	if !ok {
+		log.Printf("debug: proxy/gemini_signatures: injectGeminiThoughtSignatures: no messages array")
 		return 0, 0
 	}
+	log.Printf("debug: proxy/gemini_signatures: injectGeminiThoughtSignatures: %d messages", len(msgs))
 	changed := false
 	out := make([]any, len(msgs))
 	for i, m := range msgs {
@@ -170,6 +184,7 @@ func injectGeminiThoughtSignatures(body map[string]any, cache *thoughtSignatureC
 		if !ok || len(calls) == 0 {
 			continue
 		}
+		log.Printf("debug: proxy/gemini_signatures: injectGeminiThoughtSignatures: message[%d] has %d tool calls", i, len(calls))
 		patched := make([]any, len(calls))
 		msgChanged := false
 		for j, tc := range calls {
@@ -179,6 +194,7 @@ func injectGeminiThoughtSignatures(body map[string]any, cache *thoughtSignatureC
 				continue
 			}
 			if hasThoughtSignature(tcm) {
+				log.Printf("debug: proxy/gemini_signatures: injectGeminiThoughtSignatures: call[%d] already signed, skipping", j)
 				continue // client replayed it; leave untouched
 			}
 			id, _ := tcm["id"].(string)
@@ -187,13 +203,16 @@ func injectGeminiThoughtSignatures(body map[string]any, cache *thoughtSignatureC
 				sig, known = cache.get(id)
 			}
 			if known && sig == "" {
+				log.Printf("debug: proxy/gemini_signatures: injectGeminiThoughtSignatures: call[%d] id=%s unsigned sibling, skipping", j, id)
 				continue // unsigned on purpose (parallel sibling)
 			}
 			if !known {
 				sig = skipThoughtSignatureValidator
 				sentinel++
+				log.Printf("debug: proxy/gemini_signatures: injectGeminiThoughtSignatures: call[%d] id=%s using sentinel", j, id)
 			} else {
 				fromCache++
+				log.Printf("debug: proxy/gemini_signatures: injectGeminiThoughtSignatures: call[%d] id=%s from cache", j, id)
 			}
 			copied := copyMap(tcm)
 			setThoughtSignature(copied, sig)
@@ -210,6 +229,7 @@ func injectGeminiThoughtSignatures(body map[string]any, cache *thoughtSignatureC
 	if changed {
 		body["messages"] = out
 	}
+	log.Printf("debug: proxy/gemini_signatures: injectGeminiThoughtSignatures: from_cache=%d sentinel=%d changed=%v", fromCache, sentinel, changed)
 	return fromCache, sentinel
 }
 
@@ -218,33 +238,35 @@ func injectGeminiThoughtSignatures(body map[string]any, cache *thoughtSignatureC
 func hasThoughtSignature(toolCall map[string]any) bool {
 	extra, ok := toolCall["extra_content"].(map[string]any)
 	if !ok {
+		log.Printf("debug: proxy/gemini_signatures: hasThoughtSignature: no extra_content")
 		return false
 	}
 	google, ok := extra["google"].(map[string]any)
 	if !ok {
+		log.Printf("debug: proxy/gemini_signatures: hasThoughtSignature: no google in extra_content")
 		return false
 	}
 	sig, _ := google["thought_signature"].(string)
-	return sig != ""
+	result := sig != ""
+	log.Printf("debug: proxy/gemini_signatures: hasThoughtSignature: result=%v", result)
+	return result
 }
 
 // setThoughtSignature writes sig at extra_content.google.thought_signature,
 // building fresh nested maps so no sibling field of an existing
 // extra_content object is clobbered or shared with the original.
 func setThoughtSignature(toolCall map[string]any, sig string) {
+	log.Printf("debug: proxy/gemini_signatures: setThoughtSignature: sig=%s", sig)
 	extra := map[string]any{}
 	if orig, ok := toolCall["extra_content"].(map[string]any); ok {
-		for k, v := range orig {
-			extra[k] = v
-		}
+		maps.Copy(extra, orig)
 	}
 	google := map[string]any{}
 	if orig, ok := extra["google"].(map[string]any); ok {
-		for k, v := range orig {
-			google[k] = v
-		}
+		maps.Copy(google, orig)
 	}
 	google["thought_signature"] = sig
 	extra["google"] = google
 	toolCall["extra_content"] = extra
+	log.Printf("debug: proxy/gemini_signatures: setThoughtSignature: done")
 }

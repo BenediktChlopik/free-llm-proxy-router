@@ -92,17 +92,25 @@ func quirksFor(providerID string) providerQuirks {
 // rateLimitCooldown is the 429 cooldown for providerID: the provider's own
 // rule if it has one, else defaultRateLimit.
 func (q providerQuirks) rateLimitCooldown(providerID string, resp *Response) (time.Duration, rateLimitScope) {
+	log.Printf("debug: proxy/quirks: rateLimitCooldown: provider=%s status=%d", providerID, respStatusCode(resp))
 	if q.rateLimit != nil {
-		return q.rateLimit(resp)
+		wait, scope := q.rateLimit(resp)
+		log.Printf("debug: proxy/quirks: rateLimitCooldown: provider=%s custom wait=%v scope=%v", providerID, wait, scope)
+		return wait, scope
 	}
-	return defaultRateLimit(providerID, resp), scopeKeySlot
+	wait, scope := defaultRateLimit(providerID, resp), scopeKeySlot
+	log.Printf("debug: proxy/quirks: rateLimitCooldown: provider=%s default wait=%v scope=%v", providerID, wait, scope)
+	return wait, scope
 }
 
 // usageModelFor is the model a successful call is counted under.
 func (q providerQuirks) usageModelFor(modelID string, resp *Response) string {
 	if q.usageModel != nil {
-		return q.usageModel(modelID, resp)
+		result := q.usageModel(modelID, resp)
+		log.Printf("debug: proxy/quirks: usageModelFor: model=%s -> %s", modelID, result)
+		return result
 	}
+	log.Printf("debug: proxy/quirks: usageModelFor: model=%s (default)", modelID)
 	return modelID
 }
 
@@ -111,20 +119,25 @@ func (q providerQuirks) usageModelFor(modelID string, resp *Response) string {
 // not on this key's free tier, so retrying soon is pointless). Without any
 // retry hint the guess is floored at min429Cooldown.
 func defaultRateLimit(providerID string, resp *Response) time.Duration {
+	log.Printf("debug: proxy/quirks: defaultRateLimit: provider=%s status=%d", providerID, respStatusCode(resp))
 	if isZeroQuota(resp.Body) {
+		log.Printf("debug: proxy/quirks: defaultRateLimit: zero quota detected, returning %v", zeroQuotaCooldown)
 		return zeroQuotaCooldown
 	}
 	info := ratelimit.ExtractRateLimitInfo(providerID, resp.Header, resp.Body)
 	wait := info.WaitDuration()
 	if info.RetryAfterMs <= 0 && wait < min429Cooldown {
 		wait = min429Cooldown
+		log.Printf("debug: proxy/quirks: defaultRateLimit: floored to min429Cooldown=%v", min429Cooldown)
 	}
+	log.Printf("debug: proxy/quirks: defaultRateLimit: provider=%s wait=%v", providerID, wait)
 	return wait
 }
 
 // cerebrasAdmit applies the RPS-level pre-emptive check (finer than a
 // cooldown) and the request spacing shared by all concurrent requests.
 func cerebrasAdmit(ctx context.Context, env quirkEnv, modelID string, _ int) (func(), *attemptResult) {
+	log.Printf("debug: proxy/quirks: cerebrasAdmit: model=%s spacing=%v", modelID, env.cerebrasSpacing)
 	tracker := env.rateLimiter.Provider("cerebras")
 	if !tracker.CanRequest(modelID, 0, 0) {
 		log.Printf("fallback: cerebras pre-emptive skip (rate limited)")
@@ -135,14 +148,18 @@ func cerebrasAdmit(ctx context.Context, env quirkEnv, modelID string, _ int) (fu
 			return nil, &attemptResult{err: err}
 		}
 	}
+	log.Printf("debug: proxy/quirks: cerebrasAdmit: model=%s admitted", modelID)
 	return nil, nil
 }
 
 // cerebrasOnSuccess slows down pre-emptively when the headers say fewer
 // than two requests are left in the window.
 func cerebrasOnSuccess(env quirkEnv, resp *Response) {
+	log.Printf("debug: proxy/quirks: cerebrasOnSuccess: status=%d", respStatusCode(resp))
 	info := ratelimit.ExtractRateLimitInfo("cerebras", resp.Header, resp.Body)
+	log.Printf("debug: proxy/quirks: cerebrasOnSuccess: remaining_requests=%d wait_duration=%v", info.RemainingRequests, info.WaitDuration())
 	if info.RemainingRequests >= 0 && info.RemainingRequests < 2 {
+		log.Printf("debug: proxy/quirks: cerebrasOnSuccess: remaining < 2, applying preemptive slowdown")
 		env.rateLimiter.Provider("cerebras").PreemptiveSlowdown(info.WaitDuration())
 	}
 }
@@ -151,7 +168,9 @@ func cerebrasOnSuccess(env quirkEnv, resp *Response) {
 // concurrent requests cannot overshoot it. The slot is handed back unless
 // the model actually answered.
 func geminiAdmit(_ context.Context, env quirkEnv, modelID string, estTokens int) (func(), *attemptResult) {
+	log.Printf("debug: proxy/quirks: geminiAdmit: model=%s est_tokens=%d", modelID, estTokens)
 	if env.geminiTracker == nil {
+		log.Printf("debug: proxy/quirks: geminiAdmit: geminiTracker is nil")
 		return nil, nil
 	}
 	release, ok := env.geminiTracker.Reserve(modelID, estTokens)
@@ -159,25 +178,32 @@ func geminiAdmit(_ context.Context, env quirkEnv, modelID string, estTokens int)
 		log.Printf("fallback: gemini %s over local quota — skipping model", modelID)
 		return nil, &attemptResult{outcome: outSkipModel}
 	}
+	log.Printf("debug: proxy/quirks: geminiAdmit: model=%s reserved", modelID)
 	return release, nil
 }
 
 // huggingFaceRetryWait waits out a cold start: a 503 whose body says the
 // model is loading is retried once on the same model.
 func huggingFaceRetryWait(resp *Response) time.Duration {
+	log.Printf("debug: proxy/quirks: huggingFaceRetryWait: status=%d", respStatusCode(resp))
 	if resp == nil || resp.StatusCode != http.StatusServiceUnavailable {
 		return 0
 	}
-	return time.Duration(parseHFLoadingWait(resp.Body)) * time.Millisecond
+	wait := time.Duration(parseHFLoadingWait(resp.Body)) * time.Millisecond
+	log.Printf("debug: proxy/quirks: huggingFaceRetryWait: wait=%v", wait)
+	return wait
 }
 
 // openRouterUsageModel counts a call under the model OpenRouter actually
 // used (its models[] fallback may pick another), except for the
 // openrouter/free router, which is tracked as itself.
 func openRouterUsageModel(modelID string, resp *Response) string {
+	log.Printf("debug: proxy/quirks: openRouterUsageModel: model=%s used_model=%s", modelID, resp.UsedModel)
 	if resp.UsedModel != "" && modelID != "openrouter/free" {
+		log.Printf("debug: proxy/quirks: openRouterUsageModel: using used_model=%s", resp.UsedModel)
 		return resp.UsedModel
 	}
+	log.Printf("debug: proxy/quirks: openRouterUsageModel: using model=%s", modelID)
 	return modelID
 }
 
@@ -186,17 +212,25 @@ func openRouterUsageModel(modelID string, resp *Response) string {
 // same way until the reset. Other key slots are other accounts and stay
 // usable. Any other 429 is handled like a generic provider's.
 func openRouterRateLimit(resp *Response) (time.Duration, rateLimitScope) {
+	log.Printf("debug: proxy/quirks: openRouterRateLimit: status=%d", respStatusCode(resp))
 	info := ratelimit.ExtractRateLimitInfo("openrouter", resp.Header, resp.Body)
+	log.Printf("debug: proxy/quirks: openRouterRateLimit: IsDailyLimitExhausted=%v", info.IsDailyLimitExhausted)
 	if info.IsDailyLimitExhausted {
-		return info.WaitDuration(), scopeKeySlotAllModels
+		wait := info.WaitDuration()
+		log.Printf("debug: proxy/quirks: openRouterRateLimit: daily limit exhausted, wait=%v scope=scopeKeySlotAllModels", wait)
+		return wait, scopeKeySlotAllModels
 	}
-	return defaultRateLimit("openrouter", resp), scopeKeySlot
+	wait, scope := defaultRateLimit("openrouter", resp), scopeKeySlot
+	log.Printf("debug: proxy/quirks: openRouterRateLimit: default wait=%v scope=%v", wait, scope)
+	return wait, scope
 }
 
 // parseHFLoadingWait extracts the estimated_time from a HuggingFace 503 body.
 // Returns 0 if not a loading response.
 func parseHFLoadingWait(body []byte) int64 {
+	log.Printf("debug: proxy/quirks: parseHFLoadingWait: body=%s", string(body)[:min(len(body), 200)])
 	if !strings.Contains(string(body), "loading") {
+		log.Printf("debug: proxy/quirks: parseHFLoadingWait: not a loading response")
 		return 0
 	}
 	var hfErr struct {
@@ -207,7 +241,9 @@ func parseHFLoadingWait(body []byte) int64 {
 		if ms > 60_000 {
 			ms = 60_000 // cap at 60s
 		}
+		log.Printf("debug: proxy/quirks: parseHFLoadingWait: estimated_time=%f ms=%d", hfErr.EstimatedTime, ms)
 		return ms
 	}
+	log.Printf("debug: proxy/quirks: parseHFLoadingWait: default 30s")
 	return 30_000 // default 30s if not specified
 }

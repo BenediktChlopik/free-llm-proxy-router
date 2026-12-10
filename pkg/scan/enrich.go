@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -164,26 +165,40 @@ func fetchContextIndex(ctx context.Context, client *http.Client, url string) (co
 // that block's window wins; otherwise the cross-provider minimum is used.
 // Returns how many entries were filled.
 func FillContextWindows(entries []catalog.CatalogEntry, idx contextIndex) int {
+	log.Printf("debug: scanner: FillContextWindows: %d entries to enrich", len(entries))
 	filled := 0
 	for i := range entries {
 		e := &entries[i]
 		if e.ContextWindow > 0 {
 			continue
 		}
-		if cw := idx.windowFor(e.ProviderID, nameSegment(e.ModelID)); cw > 0 {
+		seg := nameSegment(e.ModelID)
+		if cw := idx.windowFor(e.ProviderID, seg); cw > 0 {
+			log.Printf("debug: scanner: FillContextWindows: provider=%s model=%s segment=%s context_window=%d",
+				e.ProviderID, e.ModelID, seg, cw)
 			e.ContextWindow = cw
 			filled++
+		} else {
+			log.Printf("debug: scanner: FillContextWindows: provider=%s model=%s segment=%s no context window found",
+				e.ProviderID, e.ModelID, seg)
 		}
 	}
+	log.Printf("debug: scanner: FillContextWindows: filled %d entries", filled)
 	return filled
 }
 
 // EnrichContextWindows fills missing context windows in catalog entries from
 // models.dev (see fetchContextIndex). Client may be nil for a default.
 func EnrichContextWindows(ctx context.Context, client *http.Client, entries []catalog.CatalogEntry) (int, error) {
+	log.Printf("debug: scanner: EnrichContextWindows: %d entries to enrich from models.dev", len(entries))
 	idx, err := fetchContextIndex(ctx, client, modelsDevURL)
 	if err != nil {
+		log.Printf("debug: scanner: EnrichContextWindows: fetchContextIndex failed: %v", err)
 		return 0, err
 	}
-	return FillContextWindows(entries, idx), nil
+	log.Printf("debug: scanner: EnrichContextWindows: fetched context index with %d provider blocks and %d min windows",
+		len(idx.byProvider), len(idx.minWindow))
+	filled := FillContextWindows(entries, idx)
+	log.Printf("debug: scanner: EnrichContextWindows: filled %d context windows", filled)
+	return filled, nil
 }

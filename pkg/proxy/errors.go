@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"encoding/json"
+	"log"
 	"net/http"
 	"time"
 )
@@ -11,6 +12,7 @@ import (
 //
 //	{"error":{"message":"…","type":"invalid_request_error","param":null,"code":"…"}}
 func writeError(w http.ResponseWriter, status int, errType, code, message string) {
+	log.Printf("debug: proxy/errors: writeError: status=%d type=%s code=%s message=%s", status, errType, code, message)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
@@ -30,13 +32,12 @@ const defaultRetryAfter = 5 * time.Second
 // retryAfterSeconds turns the earliest provider recovery time into a
 // Retry-After value: whole seconds, rounded up, at least 1.
 func retryAfterSeconds(recovery time.Time) int {
+	log.Printf("debug: proxy/errors: retryAfterSeconds: recovery=%v", recovery)
 	wait := defaultRetryAfter
 	if !recovery.IsZero() {
 		wait = time.Until(recovery)
 	}
-	secs := int((wait + time.Second - 1) / time.Second)
-	if secs < 1 {
-		secs = 1
-	}
+	secs := max(int((wait+time.Second-1)/time.Second), 1)
+	log.Printf("debug: proxy/errors: retryAfterSeconds: wait=%v secs=%d", wait, secs)
 	return secs
 }

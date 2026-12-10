@@ -2,6 +2,7 @@
 package catalog
 
 import (
+	"log"
 	"strings"
 	"time"
 
@@ -74,8 +75,10 @@ type Catalog struct {
 // FilterBlocklisted removes any entry whose "provider_id/model_id" appears in Blocklist.
 func (c *Catalog) FilterBlocklisted() {
 	if len(c.Blocklist) == 0 {
+		log.Printf("debug: catalog: FilterBlocklisted: blocklist empty, skipping")
 		return
 	}
+	log.Printf("debug: catalog: FilterBlocklisted: %d entries before filter, %d in blocklist", len(c.Entries), len(c.Blocklist))
 	blocked := make(map[string]struct{}, len(c.Blocklist))
 	for _, b := range c.Blocklist {
 		blocked[b] = struct{}{}
@@ -86,6 +89,7 @@ func (c *Catalog) FilterBlocklisted() {
 			kept = append(kept, e)
 		}
 	}
+	log.Printf("debug: catalog: FilterBlocklisted: %d entries after filter", len(kept))
 	c.Entries = kept
 }
 
@@ -94,31 +98,38 @@ func (c *Catalog) Block(providerID, modelID string) {
 	key := providerID + "/" + modelID
 	for _, b := range c.Blocklist {
 		if b == key {
+			log.Printf("debug: catalog: Block: key %s already in blocklist, skipping", key)
 			return
 		}
 	}
+	log.Printf("debug: catalog: Block: adding %s to blocklist (was %d entries)", key, len(c.Blocklist))
 	c.Blocklist = append(c.Blocklist, key)
 }
 
 // ByProvider returns all entries for the given provider.
 func (c *Catalog) ByProvider(providerID string) []CatalogEntry {
+	log.Printf("debug: catalog: ByProvider(%s): %d total entries to search", providerID, len(c.Entries))
 	var out []CatalogEntry
 	for _, e := range c.Entries {
 		if e.ProviderID == providerID {
 			out = append(out, e)
 		}
 	}
+	log.Printf("debug: catalog: ByProvider(%s): found %d entries", providerID, len(out))
 	return out
 }
 
 // Find returns the entry for a given provider+model pair, or nil.
 func (c *Catalog) Find(providerID, modelID string) *CatalogEntry {
+	log.Printf("debug: catalog: Find(%s/%s): scanning %d entries", providerID, modelID, len(c.Entries))
 	for i := range c.Entries {
 		e := &c.Entries[i]
 		if e.ProviderID == providerID && e.ModelID == modelID {
+			log.Printf("debug: catalog: Find(%s/%s): found at index %d", providerID, modelID, i)
 			return e
 		}
 	}
+	log.Printf("debug: catalog: Find(%s/%s): not found", providerID, modelID)
 	return nil
 }
 
@@ -136,12 +147,14 @@ func (c *Catalog) MarkNeedsReverification(providerID, modelID string) {
 // Non-chat models are skipped here too, so a catalog written before a filter
 // existed never routes a chat request to an embedder or a safety classifier.
 func (c *Catalog) FreeEntries() []CatalogEntry {
+	log.Printf("debug: catalog: FreeEntries: %d total entries, checking IsFree and IsChatModel", len(c.Entries))
 	var out []CatalogEntry
 	for _, e := range c.Entries {
 		if e.IsFree && IsChatModel(e.ModelID) {
 			out = append(out, e)
 		}
 	}
+	log.Printf("debug: catalog: FreeEntries: %d free chat entries returned", len(out))
 	return out
 }
 
@@ -151,25 +164,39 @@ func (c *Catalog) FreeEntries() []CatalogEntry {
 // not have keys for every provider, so a partial scan never wipes models.
 func (c *Catalog) KeepUnscanned(prev *Catalog) []string {
 	if prev == nil {
+		log.Printf("debug: catalog: KeepUnscanned: prev is nil, returning nil")
 		return nil
 	}
+	log.Printf("debug: catalog: KeepUnscanned: prev has %d entries, c has %d entries", len(prev.Entries), len(c.Entries))
 	scanned := make(map[string]bool)
 	for _, e := range c.Entries {
 		scanned[e.ProviderID] = true
 	}
+	log.Printf("debug: catalog: KeepUnscanned: scanned providers: %v", keysToStrings(scanned))
 	var kept []string
 	seen := make(map[string]bool)
 	for _, e := range prev.Entries {
 		if scanned[e.ProviderID] {
+			log.Printf("debug: catalog: KeepUnscanned: provider %s already scanned, skipping", e.ProviderID)
 			continue
 		}
 		if !seen[e.ProviderID] {
 			seen[e.ProviderID] = true
 			kept = append(kept, e.ProviderID)
+			log.Printf("debug: catalog: KeepUnscanned: carrying forward provider %s", e.ProviderID)
 		}
 		c.Entries = append(c.Entries, e)
 	}
+	log.Printf("debug: catalog: KeepUnscanned: carried %d providers forward, total entries now %d", len(kept), len(c.Entries))
 	return kept
+}
+
+func keysToStrings(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	return out
 }
 
 // nonChatPatterns match model IDs that cannot answer a chat request: embeddings,

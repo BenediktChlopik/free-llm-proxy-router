@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -51,6 +52,7 @@ func (s *OpenRouterScanner) ScanFreeModels(ctx context.Context, cfg config.Provi
 		endpoint = "/models"
 	}
 	url := strings.TrimRight(cfg.BaseURL, "/") + endpoint
+	log.Printf("debug: OpenRouterScanner: scanning %s endpoint=%s", cfg.ID, endpoint)
 
 	req, err := makeRequest(ctx, url, cfg)
 	if err != nil {
@@ -59,6 +61,7 @@ func (s *OpenRouterScanner) ScanFreeModels(ctx context.Context, cfg config.Provi
 
 	resp, err := s.Client.Do(req)
 	if err != nil {
+		log.Printf("debug: OpenRouterScanner: %s models request error: %v", cfg.ID, err)
 		return nil, fmt.Errorf("openrouter models request: %w", err)
 	}
 	defer resp.Body.Close()
@@ -68,27 +71,38 @@ func (s *OpenRouterScanner) ScanFreeModels(ctx context.Context, cfg config.Provi
 	if tc := resp.Header.Get("x-total-count"); tc != "" {
 		totalCount, _ = strconv.Atoi(tc)
 		_ = totalCount // future: paginate if needed
+		log.Printf("debug: OpenRouterScanner: %s x-total-count=%d", cfg.ID, totalCount)
 	}
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
+		log.Printf("debug: OpenRouterScanner: %s reading response error: %v", cfg.ID, err)
 		return nil, fmt.Errorf("reading openrouter response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
+		log.Printf("debug: OpenRouterScanner: %s models status %d body=%s", cfg.ID, resp.StatusCode, string(body)[:200])
 		return nil, fmt.Errorf("openrouter models: status %d: %s", resp.StatusCode, body)
 	}
 
+	log.Printf("debug: OpenRouterScanner: %s response body size=%d first 300 chars=%s", cfg.ID, len(body), string(body)[:300])
+
 	var or orModelsResponse
 	if err := json.Unmarshal(body, &or); err != nil {
+		log.Printf("debug: OpenRouterScanner: %s parsing error: %v", cfg.ID, err)
 		return nil, fmt.Errorf("parsing openrouter models: %w", err)
 	}
 
+	log.Printf("debug: OpenRouterScanner: %s parsed %d model entries", cfg.ID, len(or.Data))
+
 	var entries []catalog.CatalogEntry
-	for _, m := range or.Data {
+	for i, m := range or.Data {
 		isFreeByPricing := m.Pricing.Prompt == "0" && m.Pricing.Completion == "0"
 		isFreeByMarker := strings.HasSuffix(m.ID, ":free")
+		log.Printf("debug: OpenRouterScanner: %s model[%d] id=%s pricing.prompt=%s pricing.completion=%s is_free_by_pricing=%v is_free_by_marker=%v",
+			cfg.ID, i, m.ID, m.Pricing.Prompt, m.Pricing.Completion, isFreeByPricing, isFreeByMarker)
 
 		if !isFreeByPricing && !isFreeByMarker {
+			log.Printf("debug: OpenRouterScanner: %s model %s not free (pricing or marker)", cfg.ID, m.ID)
 			continue
 		}
 
@@ -109,6 +123,9 @@ func (s *OpenRouterScanner) ScanFreeModels(ctx context.Context, cfg config.Provi
 			DiscoveredAt:   time.Now(),
 			LastVerifiedAt: time.Now(),
 		})
+		log.Printf("debug: OpenRouterScanner: %s added entry: provider=%s model=%s context_window=%d",
+			cfg.ID, cfg.ID, m.ID, m.Context)
 	}
+	log.Printf("debug: OpenRouterScanner: %s total entries=%d", cfg.ID, len(entries))
 	return entries, nil
 }

@@ -2,6 +2,7 @@ package strategy
 
 import (
 	"cmp"
+	"log"
 	"slices"
 	"strings"
 
@@ -46,9 +47,11 @@ type StrategyLongContext struct {
 func (s *StrategyLongContext) Name() string { return "long_context" }
 
 func (s *StrategyLongContext) Rank(req Request, entries []catalog.CatalogEntry, enriched *models.EnrichedCatalog) []RankedEntry {
+	log.Printf("debug: strategy/long_context: Rank: %d entries to rank", len(entries))
 	// need is the context the request will occupy: prompt plus the reply
 	// budget. A model with a smaller window is a guaranteed upstream 400.
 	need := req.EstimatedPromptTokens + req.MaxTokens
+	log.Printf("debug: strategy/long_context: need=%d (prompt=%d max_tokens=%d)", need, req.EstimatedPromptTokens, req.MaxTokens)
 	// A prompt that fits every free model can go quality-first (when opted
 	// in) and save the big-context models for the requests only they hold.
 	threshold := s.SmallPromptThreshold
@@ -57,13 +60,16 @@ func (s *StrategyLongContext) Rank(req Request, entries []catalog.CatalogEntry, 
 	}
 	small := s.SmallPromptQualityFirst &&
 		req.EstimatedPromptTokens > 0 && req.EstimatedPromptTokens <= threshold
+	log.Printf("debug: strategy/long_context: small=%v threshold=%d SmallPromptQualityFirst=%v", small, threshold, s.SmallPromptQualityFirst)
 	ranked := make([]RankedEntry, 0, len(entries))
 	for i := range entries {
 		e := &entries[i]
 		if !e.IsFree {
+			log.Printf("debug: strategy/long_context: entry %d skipped not free: provider=%s model=%s", i, e.ProviderID, e.ModelID)
 			continue
 		}
 		score := longContextScore(e, enriched, need, small)
+		log.Printf("debug: strategy/long_context: entry %d provider=%s model=%s score=%f", i, e.ProviderID, e.ModelID, score)
 		ranked = append(ranked, RankedEntry{
 			Entry:      e,
 			ProviderID: e.ProviderID,
@@ -71,6 +77,7 @@ func (s *StrategyLongContext) Rank(req Request, entries []catalog.CatalogEntry, 
 			Score:      score,
 		})
 	}
+	log.Printf("debug: strategy/long_context: ranked %d candidates after sorting", len(ranked))
 	// Fully deterministic: context tiers commonly tie (several 1M-context
 	// Gemini models at once), and with an unstable sort which model actually
 	// served a request was luck of the draw. Equal scores fall back to a
@@ -90,13 +97,16 @@ func (s *StrategyLongContext) Rank(req Request, entries []catalog.CatalogEntry, 
 }
 
 func longContextScore(e *catalog.CatalogEntry, enriched *models.EnrichedCatalog, need int, small bool) float64 {
+	log.Printf("debug: strategy/long_context: longContextScore: provider=%s model=%s need=%d small=%v", e.ProviderID, e.ModelID, need, small)
 	// Use enriched context window if available
 	contextWindow := e.ContextWindow
 	if contextWindow == 0 && enriched != nil {
+		log.Printf("debug: strategy/long_context: contextWindow=0, checking enriched catalog")
 		for _, em := range enriched.Models {
 			for _, inst := range em.Instances {
 				if inst.ProviderID == e.ProviderID && inst.ModelID == e.ModelID {
 					contextWindow = inst.ContextWindow
+					log.Printf("debug: strategy/long_context: enriched contextWindow=%d", contextWindow)
 					break
 				}
 			}
@@ -120,11 +130,14 @@ func longContextScore(e *catalog.CatalogEntry, enriched *models.EnrichedCatalog,
 			}
 		}
 	}
+	log.Printf("debug: strategy/long_context: contextWindow=%d tier=%f", contextWindow, tier)
 
 	// A window that cannot hold prompt + reply ranks below every model
 	// that fits, whatever its tier: the upstream would reject the request.
 	if need > 0 && contextWindow > 0 && contextWindow < need {
-		return tier + doesNotFitPenalty
+		result := tier + doesNotFitPenalty
+		log.Printf("debug: strategy/long_context: contextWindow=%d < need=%d, result=%f (doesNotFitPenalty)", contextWindow, need, result)
+		return result
 	}
 
 	if small {
@@ -132,12 +145,16 @@ func longContextScore(e *catalog.CatalogEntry, enriched *models.EnrichedCatalog,
 		// window — smaller windows first, so 1M-context models are saved
 		// for the requests only they can hold. The quality term dominates:
 		// a tiny model still ranks last.
-		return smallPromptQuality(e)*10 + windowTerm(contextWindow)
+		result := smallPromptQuality(e)*10 + windowTerm(contextWindow)
+		log.Printf("debug: strategy/long_context: small request, result=%f", result)
+		return result
 	}
 
 	// Better models first within a tier; quality can never cross tiers
 	// because the adjustment is clamped below half the smallest tier gap.
-	return tier + qualityAdjustment(e)
+	result := tier + qualityAdjustment(e)
+	log.Printf("debug: strategy/long_context: result=%f (tier=%f qualityAdjustment=%f)", result, tier, qualityAdjustment(e))
+	return result
 }
 
 // qualityTieBreakSpan bounds qualityAdjustment below half the smallest gap
@@ -152,14 +169,17 @@ const qualityTieBreakSpan = 0.2
 // Like the rest of the classifiers it works purely on name patterns — no
 // model names are hardcoded.
 func qualityAdjustment(e *catalog.CatalogEntry) float64 {
+	log.Printf("debug: strategy/long_context: qualityAdjustment: provider=%s model=%s", e.ProviderID, e.ModelID)
 	modelID := e.ModelID
 	adj := 0.0
 	if isLiteVariant(modelID) {
 		adj += 0.15 // the "lite" variant is a family's weakest member
+		log.Printf("debug: strategy/long_context: qualityAdjustment: lite variant, adj=%.2f", adj)
 	}
 	for _, c := range e.Capabilities() {
 		if c == models.CapCode {
 			adj -= 0.1 // code-tuned models answer coding prompts better
+			log.Printf("debug: strategy/long_context: qualityAdjustment: code capability, adj=%.2f", adj)
 		}
 	}
 	switch models.ClassifyTier(e.ParamScale()) {
@@ -170,10 +190,13 @@ func qualityAdjustment(e *catalog.CatalogEntry) float64 {
 	case models.TierPerformance:
 		adj -= 0.05
 	}
+	log.Printf("debug: strategy/long_context: qualityAdjustment: tier adjustment applied, adj=%.2f", adj)
 	if adj > qualityTieBreakSpan {
+		log.Printf("debug: strategy/long_context: qualityAdjustment: clamped to %.2f", qualityTieBreakSpan)
 		return qualityTieBreakSpan
 	}
 	if adj < -qualityTieBreakSpan {
+		log.Printf("debug: strategy/long_context: qualityAdjustment: clamped to %.2f", -qualityTieBreakSpan)
 		return -qualityTieBreakSpan
 	}
 	return adj
@@ -199,11 +222,13 @@ func windowTerm(contextWindow int) float64 {
 // mid/large general models, then small and "lite" models, tiny models last.
 // Purely name-pattern based, like the rest of the classifiers.
 func smallPromptQuality(e *catalog.CatalogEntry) float64 {
+	log.Printf("debug: strategy/long_context: smallPromptQuality: provider=%s model=%s", e.ProviderID, e.ModelID)
 	modelID := e.ModelID
 	rank := 1.0
 	for _, c := range e.Capabilities() {
 		if c == models.CapCode {
 			rank = 0 // code-tuned models lead unless tiny or small (tier switch below)
+			log.Printf("debug: strategy/long_context: smallPromptQuality: code capability, rank=0")
 		}
 	}
 	switch models.ClassifyTier(e.ParamScale()) {
@@ -214,9 +239,12 @@ func smallPromptQuality(e *catalog.CatalogEntry) float64 {
 	case models.TierPerformance:
 		rank = 0 // the biggest models are first-class too
 	}
+	log.Printf("debug: strategy/long_context: smallPromptQuality: after tier switch, rank=%.1f", rank)
 	if isLiteVariant(modelID) {
 		rank++ // the lite variant of a family is its weakest member
+		log.Printf("debug: strategy/long_context: smallPromptQuality: lite variant, rank=%.1f", rank)
 	}
+	log.Printf("debug: strategy/long_context: smallPromptQuality: final rank=%.1f", rank)
 	return rank
 }
 

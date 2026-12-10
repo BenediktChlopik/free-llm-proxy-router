@@ -38,8 +38,10 @@ func (d *Dispatcher) ScanAll(ctx context.Context, providers []config.ProviderCon
 		UpdatedAt: time.Now(),
 	}
 
+	log.Printf("debug: ScanAll: %d providers to scan", len(providers))
 	for _, p := range providers {
 		if !p.Enabled {
+			log.Printf("debug: ScanAll: provider %s disabled — skipping", p.ID)
 			continue
 		}
 		scanner := d.scannerFor(p.ID)
@@ -49,27 +51,38 @@ func (d *Dispatcher) ScanAll(ctx context.Context, providers []config.ProviderCon
 		}
 
 		log.Printf("scan: scanning provider %s ...", p.ID)
+		log.Printf("debug: ScanAll: provider %s base_url=%s timeout=%s", p.ID, p.BaseURL, p.Timeout)
 		entries, err := scanner.ScanFreeModels(ctx, p)
 		if err != nil {
 			log.Printf("scan: %s error: %v — continuing", p.ID, err)
 			continue
 		}
+		log.Printf("debug: ScanAll: provider %s raw entries=%d", p.ID, len(entries))
+		for _, e := range entries {
+			log.Printf("debug: ScanAll: provider %s entry: model_id=%s is_free=%v tier_type=%s context_window=%d",
+				p.ID, e.ModelID, e.IsFree, e.TierType, e.ContextWindow)
+		}
 		entries = dropNonChat(entries)
 		cat.Entries = append(cat.Entries, entries...)
 		log.Printf("scan: %s → %d entries", p.ID, len(entries))
 	}
+	log.Printf("debug: ScanAll: total catalog entries=%d", len(cat.Entries))
 	return cat, nil
 }
 
 // dropNonChat removes embedders, classifiers and other models that cannot
 // answer chat requests. Applied to every scanner, so none can forget it.
 func dropNonChat(entries []catalog.CatalogEntry) []catalog.CatalogEntry {
+	log.Printf("debug: scanner: dropNonChat: %d entries before filter", len(entries))
 	out := entries[:0]
 	for _, e := range entries {
 		if catalog.IsChatModel(e.ModelID) {
 			out = append(out, e)
+		} else {
+			log.Printf("debug: scanner: dropNonChat: dropping non-chat model: %s", e.ModelID)
 		}
 	}
+	log.Printf("debug: scanner: dropNonChat: %d entries after filter", len(out))
 	return out
 }
 
@@ -96,6 +109,7 @@ func buildAuthHeader(cfg config.ProviderConfig) (string, string) {
 
 // makeRequest creates a GET request with provider auth headers applied.
 func makeRequest(ctx context.Context, url string, cfg config.ProviderConfig) (*http.Request, error) {
+	log.Printf("debug: scanner: makeRequest: url=%s provider=%s", url, cfg.ID)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("building request: %w", err)
@@ -105,10 +119,12 @@ func makeRequest(ctx context.Context, url string, cfg config.ProviderConfig) (*h
 	h, v := buildAuthHeader(cfg)
 	if v != "" && v != "Bearer " {
 		req.Header.Set(h, v)
+		log.Printf("debug: scanner: makeRequest: auth header set")
 	}
 
 	for k, val := range cfg.ExtraHeaders {
 		req.Header.Set(k, val)
+		log.Printf("debug: scanner: makeRequest: extra header %s=%s", k, val)
 	}
 	return req, nil
 }

@@ -80,7 +80,7 @@ func TestChatCompletions_TruncatedReplyIsNotCached(t *testing.T) {
 
 	s := newTestServer(upstream.URL, 300)
 	body := `{"model":"auto","messages":[{"role":"user","content":"hi"}]}`
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		rec := httptest.NewRecorder()
 		s.handleChatCompletions(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)))
 		if rec.Header().Get("X-Cache") == "HIT" {

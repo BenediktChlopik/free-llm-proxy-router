@@ -243,7 +243,7 @@ func TestBuildBodyInjectsOnlyForGemini(t *testing.T) {
 
 func TestThoughtSignatureCacheEviction(t *testing.T) {
 	cache := newThoughtSignatureCache()
-	for i := 0; i < thoughtSignatureCacheMax+10; i++ {
+	for i := range thoughtSignatureCacheMax + 10 {
 		cache.set(fmt.Sprintf("call-%d", i), "s")
 	}
 	// The 10 oldest ids were evicted FIFO; the cap holds.

@@ -13,6 +13,7 @@ import (
 // file is written or replaced (e.g. by git-sync, free-llm-scan update, or a
 // manual copy).  The returned stop function cancels the watcher.
 func Watch(catalogPath string, onChange func(*Catalog)) (stop func(), err error) {
+	log.Printf("debug: catalog: Watch: catalogPath=%s", catalogPath)
 	expanded := expandHome(catalogPath)
 
 	watcher, err := fsnotify.NewWatcher()
@@ -45,6 +46,7 @@ func Watch(catalogPath string, onChange func(*Catalog)) (stop func(), err error)
 					continue
 				}
 				if event.Has(fsnotify.Write) || event.Has(fsnotify.Create) || event.Has(fsnotify.Rename) {
+					log.Printf("debug: catalog: Watch: file event: %s op=%s", event.Name, event.Op)
 					debounce.Reset(300 * time.Millisecond)
 				}
 			case watchErr, ok := <-watcher.Errors:
@@ -53,11 +55,13 @@ func Watch(catalogPath string, onChange func(*Catalog)) (stop func(), err error)
 				}
 				log.Printf("catalog watcher error: %v", watchErr)
 			case <-debounce.C:
+				log.Printf("debug: catalog: Watch: debounce fired, reloading catalog")
 				cat, err := Load(catalogPath)
 				if err != nil {
 					log.Printf("catalog reload error: %v", err)
 					continue
 				}
+				log.Printf("debug: catalog: Watch: catalog reloaded: %d entries", len(cat.Entries))
 				onChange(cat)
 			}
 		}

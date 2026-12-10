@@ -1,6 +1,7 @@
 package ratelimit
 
 import (
+	"log"
 	"sync"
 	"time"
 )
@@ -55,6 +56,7 @@ func (t *GeminiTracker) SetLimits(modelID string, limits GeminiModelLimits) {
 // CanRequest checks all 4 quota dimensions for the given Gemini model.
 // estimatedTokens is the approximate token count for the upcoming request.
 func (t *GeminiTracker) CanRequest(modelID string, estimatedTokens int) bool {
+	log.Printf("debug: ratelimit: GeminiTracker.CanRequest: model=%s estimated_tokens=%d", modelID, estimatedTokens)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -63,35 +65,46 @@ func (t *GeminiTracker) CanRequest(modelID string, estimatedTokens int) bool {
 	limits, ok := t.modelLimits[modelID]
 	if !ok {
 		// Unknown model — allow and let the API decide
+		log.Printf("debug: ratelimit: GeminiTracker.CanRequest: model=%s unknown, allowing", modelID)
 		return true
 	}
+	log.Printf("debug: ratelimit: GeminiTracker.CanRequest: model=%s limits RPM=%d TPM=%d RPD=%d IPM=%d",
+		modelID, limits.RPM, limits.TPM, limits.RPD, limits.IPM)
 
 	// RPM check
 	if limits.RPM > 0 {
 		w := t.getOrCreate(t.rpmCounts, modelID, time.Minute)
+		log.Printf("debug: ratelimit: GeminiTracker.CanRequest: RPM count=%d limit=%d", w.Count, limits.RPM)
 		if w.Count >= limits.RPM {
+			log.Printf("debug: ratelimit: GeminiTracker.CanRequest: RPM exhausted, rejecting")
 			return false
 		}
 	}
 	// TPM check
 	if limits.TPM > 0 && estimatedTokens > 0 {
 		w := t.getOrCreate(t.tpmCounts, modelID, time.Minute)
+		log.Printf("debug: ratelimit: GeminiTracker.CanRequest: TPM count=%d estimated=%d limit=%d", w.Count, estimatedTokens, limits.TPM)
 		if w.Count+estimatedTokens > limits.TPM {
+			log.Printf("debug: ratelimit: GeminiTracker.CanRequest: TPM exhausted, rejecting")
 			return false
 		}
 	}
 	// RPD check
 	if limits.RPD > 0 {
 		wd := t.getOrCreate(t.rpdCounts, modelID, 24*time.Hour)
+		log.Printf("debug: ratelimit: GeminiTracker.CanRequest: RPD count=%d limit=%d", wd.Count, limits.RPD)
 		if wd.Count >= limits.RPD {
+			log.Printf("debug: ratelimit: GeminiTracker.CanRequest: RPD exhausted, rejecting")
 			return false
 		}
 	}
+	log.Printf("debug: ratelimit: GeminiTracker.CanRequest: model=%s allowed", modelID)
 	return true
 }
 
 // RecordRequest increments counters for a Gemini request that was sent.
 func (t *GeminiTracker) RecordRequest(modelID string, tokens int) {
+	log.Printf("debug: ratelimit: GeminiTracker.RecordRequest: model=%s tokens=%d", modelID, tokens)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -102,6 +115,7 @@ func (t *GeminiTracker) RecordRequest(modelID string, tokens int) {
 	if tokens > 0 {
 		t.getOrCreate(t.tpmCounts, modelID, time.Minute).Count += tokens
 	}
+	log.Printf("debug: ratelimit: GeminiTracker.RecordRequest: model=%s recorded", modelID)
 }
 
 // maybeResetDay resets daily counters if midnight PT has passed.
@@ -110,6 +124,7 @@ func (t *GeminiTracker) maybeResetDay() {
 	nextMidnight := midnightPT()
 	if nextMidnight.After(t.dayStart) {
 		// A new day has started in Pacific Time
+		log.Printf("debug: ratelimit: GeminiTracker.maybeResetDay: new Pacific day starting, resetting RPD counts")
 		t.rpdCounts = make(map[string]*Window)
 		t.dayStart = nextMidnight
 	}
@@ -165,6 +180,7 @@ func defaultGeminiLimits() map[string]GeminiModelLimits {
 // any of them is counted. Call release if the request did not reach the model
 // (transport error, 429, …) to hand the slot back; release is idempotent.
 func (t *GeminiTracker) Reserve(modelID string, estimatedTokens int) (release func(), ok bool) {
+	log.Printf("debug: ratelimit: GeminiTracker.Reserve: model=%s estimated_tokens=%d", modelID, estimatedTokens)
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -172,13 +188,16 @@ func (t *GeminiTracker) Reserve(modelID string, estimatedTokens int) (release fu
 	limits, known := t.modelLimits[modelID]
 	if known {
 		if limits.RPM > 0 && t.getOrCreate(t.rpmCounts, modelID, time.Minute).Count >= limits.RPM {
+			log.Printf("debug: ratelimit: GeminiTracker.Reserve: model=%s RPM exhausted", modelID)
 			return func() {}, false
 		}
 		if limits.TPM > 0 && estimatedTokens > 0 &&
 			t.getOrCreate(t.tpmCounts, modelID, time.Minute).Count+estimatedTokens > limits.TPM {
+			log.Printf("debug: ratelimit: GeminiTracker.Reserve: model=%s TPM exhausted", modelID)
 			return func() {}, false
 		}
 		if limits.RPD > 0 && t.getOrCreate(t.rpdCounts, modelID, 24*time.Hour).Count >= limits.RPD {
+			log.Printf("debug: ratelimit: GeminiTracker.Reserve: model=%s RPD exhausted", modelID)
 			return func() {}, false
 		}
 	}
@@ -195,6 +214,7 @@ func (t *GeminiTracker) Reserve(modelID string, estimatedTokens int) (release fu
 		tpmEnd = tpm.WindowEnd
 	}
 	rpmEnd, rpdEnd, day := rpm.WindowEnd, rpd.WindowEnd, t.dayStart
+	log.Printf("debug: ratelimit: GeminiTracker.Reserve: model=%s reserved (RPM count=%d RPD count=%d)", modelID, rpm.Count, rpd.Count)
 
 	var once sync.Once
 	return func() {
@@ -228,6 +248,7 @@ type GeminiUsage struct {
 
 // Snapshot returns today's per-model request counts.
 func (t *GeminiTracker) Snapshot() *GeminiUsage {
+	log.Printf("debug: ratelimit: GeminiTracker.Snapshot: %d models in rpdCounts", len(t.rpdCounts))
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.maybeResetDay()
@@ -235,8 +256,10 @@ func (t *GeminiTracker) Snapshot() *GeminiUsage {
 	for m, w := range t.rpdCounts {
 		if w.Count > 0 {
 			u.ModelDayCounts[m] = w.Count
+			log.Printf("debug: ratelimit: GeminiTracker.Snapshot: model=%s count=%d", m, w.Count)
 		}
 	}
+	log.Printf("debug: ratelimit: GeminiTracker.Snapshot: %d models with counts", len(u.ModelDayCounts))
 	return u
 }
 
@@ -244,18 +267,22 @@ func (t *GeminiTracker) Snapshot() *GeminiUsage {
 // earlier day are dropped, since the quota has reset.
 func (t *GeminiTracker) Restore(u *GeminiUsage) {
 	if u == nil {
+		log.Printf("debug: ratelimit: GeminiTracker.Restore: usage is nil, skipping")
 		return
 	}
+	log.Printf("debug: ratelimit: GeminiTracker.Restore: day_start=%d models=%d", u.DayStart, len(u.ModelDayCounts))
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.maybeResetDay()
 	if u.DayStart != t.dayStart.Unix() {
+		log.Printf("debug: ratelimit: GeminiTracker.Restore: day_start mismatch (saved=%d current=%d), skipping", u.DayStart, t.dayStart.Unix())
 		return
 	}
 	end := t.dayStart.Add(24 * time.Hour)
 	for m, c := range u.ModelDayCounts {
 		if c > 0 {
 			t.rpdCounts[m] = &Window{Count: c, WindowEnd: end, Size: 24 * time.Hour}
+			log.Printf("debug: ratelimit: GeminiTracker.Restore: model=%s count=%d restored", m, c)
 		}
 	}
 }

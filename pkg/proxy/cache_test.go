@@ -35,7 +35,7 @@ func TestChatCompletions_CachePolicy(t *testing.T) {
 
 			s := newTestServer(upstream.URL, 300)
 			hit := false
-			for i := 0; i < 2; i++ {
+			for range 2 {
 				rec := httptest.NewRecorder()
 				s.handleChatCompletions(rec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(tc.body)))
 				if rec.Code != http.StatusOK {
@@ -83,7 +83,7 @@ func TestResponseCache_StaysWithinByteBudget(t *testing.T) {
 	c := NewResponseCache(300)
 	c.maxBytes = 10 * (1000 + cacheEntryOverhead)
 	body := []byte(strings.Repeat("x", 1000))
-	for i := 0; i < 50; i++ {
+	for i := range 50 {
 		c.Set(cacheReq(i), body)
 		if c.bytes > c.maxBytes {
 			t.Fatalf("after %d sets: %d bytes, budget %d", i+1, c.bytes, c.maxBytes)

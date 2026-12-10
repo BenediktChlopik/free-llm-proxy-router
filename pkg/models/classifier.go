@@ -1,6 +1,7 @@
 package models
 
 import (
+	"log"
 	"regexp"
 	"strconv"
 	"strings"
@@ -34,6 +35,7 @@ var (
 // No model names are hardcoded; classification is purely numeric.
 // It runs regexes: hot paths read catalog.CatalogEntry.ParamScale instead.
 func ExtractParams(modelID string) ParamScale {
+	log.Printf("debug: models: ExtractParams(%s)", modelID)
 	lower := strings.ToLower(modelID)
 
 	// Pattern 1: NxMb — Mixture of Experts (e.g. "mixtral-8x7b")
@@ -42,12 +44,14 @@ func ExtractParams(modelID string) ParamScale {
 		mB, _ := strconv.ParseFloat(m[2], 64)
 		// Empirical active-param ratio for MoE: ~23% of total experts fire per token
 		effective := n * mB * 0.23
+		log.Printf("debug: models: ExtractParams MoE match: n=%s mB=%s effective=%.2f", m[1], m[2], effective)
 		return ParamScale{Billions: mB, Effective: effective, IsEstimated: false}
 	}
 
 	// Pattern 2: explicit Nb / NB (e.g. "llama-3.1-8b", "GPT-oss-120B", "SmolLM2-1.7B")
 	if m := paramRegex.FindStringSubmatch(lower); len(m) >= 2 {
 		b, _ := strconv.ParseFloat(m[1], 64)
+		log.Printf("debug: models: ExtractParams Nb match: b=%.1f", b)
 		return ParamScale{Billions: b, Effective: b, IsEstimated: false}
 	}
 
@@ -56,10 +60,12 @@ func ExtractParams(modelID string) ParamScale {
 	// Mark IsEstimated: true.
 	for _, kw := range keywordParams {
 		if matchesWordBoundary(lower, kw.kw) {
+			log.Printf("debug: models: ExtractParams keyword match: %s -> %.1f", kw.kw, kw.b)
 			return ParamScale{Billions: kw.b, Effective: kw.b, IsEstimated: true}
 		}
 	}
 
+	log.Printf("debug: models: ExtractParams no match, returning unknown")
 	// Unknown — return zero, caller should treat as Balanced.
 	return ParamScale{IsEstimated: true}
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -30,6 +31,8 @@ type ProbeResult struct {
 
 // Probe sends a minimal request to verify a model's free access status.
 func (p *Prober) Probe(ctx context.Context, entry catalog.CatalogEntry, cfg config.ProviderConfig) ProbeResult {
+	log.Printf("debug: scanner: Probe: provider=%s model=%s endpoint=%s", cfg.ID, entry.ModelID, strings.TrimRight(cfg.BaseURL, "/")+"/chat/completions")
+
 	endpoint := strings.TrimRight(cfg.BaseURL, "/") + "/chat/completions"
 
 	payload := map[string]any{
@@ -41,11 +44,14 @@ func (p *Prober) Probe(ctx context.Context, entry catalog.CatalogEntry, cfg conf
 	}
 	if cfg.NativeFeatures.ServiceTier != "" {
 		payload["service_tier"] = cfg.NativeFeatures.ServiceTier
+		log.Printf("debug: scanner: Probe: service_tier=%s", cfg.NativeFeatures.ServiceTier)
 	}
 
 	data, _ := json.Marshal(payload)
+	log.Printf("debug: scanner: Probe: request body=%s", string(data))
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(data))
 	if err != nil {
+		log.Printf("debug: scanner: Probe: failed to build request: %v", err)
 		return ProbeResult{ProviderID: cfg.ID, ModelID: entry.ModelID, ErrMsg: err.Error()}
 	}
 	req.Header.Set("Content-Type", "application/json")
@@ -53,9 +59,11 @@ func (p *Prober) Probe(ctx context.Context, entry catalog.CatalogEntry, cfg conf
 	h, v := cfg.ResolvedAuth()
 	if v != "" && v != "Bearer " {
 		req.Header.Set(h, v)
+		log.Printf("debug: scanner: Probe: auth header set")
 	}
 	for k, val := range cfg.ExtraHeaders {
 		req.Header.Set(k, val)
+		log.Printf("debug: scanner: Probe: extra header %s=%s", k, val)
 	}
 
 	ctx2, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -64,13 +72,17 @@ func (p *Prober) Probe(ctx context.Context, entry catalog.CatalogEntry, cfg conf
 
 	resp, err := p.Client.Do(req)
 	if err != nil {
+		log.Printf("debug: scanner: Probe: request failed: %v", err)
 		return ProbeResult{ProviderID: cfg.ID, ModelID: entry.ModelID, ErrMsg: err.Error()}
 	}
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 
+	log.Printf("debug: scanner: Probe: response status=%d body_size=%d", resp.StatusCode, len(body))
+
 	// 200 or streaming 200 = accessible
 	if resp.StatusCode == http.StatusOK {
+		log.Printf("debug: scanner: Probe: %s/%s accessible (200)", cfg.ID, entry.ModelID)
 		return ProbeResult{
 			ProviderID:   cfg.ID,
 			ModelID:      entry.ModelID,
@@ -81,6 +93,7 @@ func (p *Prober) Probe(ctx context.Context, entry catalog.CatalogEntry, cfg conf
 
 	// 429 on a "free" model → needs reverification (might be rate-limited, not paid)
 	// 402/403 → not free
+	log.Printf("debug: scanner: Probe: %s/%s not accessible (status=%d)", cfg.ID, entry.ModelID, resp.StatusCode)
 	return ProbeResult{
 		ProviderID:   cfg.ID,
 		ModelID:      entry.ModelID,

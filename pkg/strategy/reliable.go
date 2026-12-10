@@ -1,6 +1,7 @@
 package strategy
 
 import (
+	"log"
 	"sort"
 
 	"github.com/kaiser-data/free-llm-proxy-router/pkg/catalog"
@@ -35,15 +36,18 @@ func successRates(t *reliability.Tracker) func(providerID string) float64 {
 }
 
 func (s *StrategyReliable) Rank(req Request, entries []catalog.CatalogEntry, enriched *models.EnrichedCatalog) []RankedEntry {
+	log.Printf("debug: strategy/reliable: Rank: %d entries to rank", len(entries))
 	ranked := make([]RankedEntry, 0, len(entries))
 	successRate := successRates(s.Tracker)
 	for i, e := range entries {
 		if !e.IsFree {
+			log.Printf("debug: strategy/reliable: entry %d skipped not free: provider=%s model=%s", i, e.ProviderID, e.ModelID)
 			continue
 		}
 		rate := successRate(e.ProviderID)
 		// Invert: lower score = higher priority
 		score := 1.0 - rate
+		log.Printf("debug: strategy/reliable: entry %d provider=%s model=%s rate=%.4f score=%f", i, e.ProviderID, e.ModelID, rate, score)
 		ranked = append(ranked, RankedEntry{
 			Entry:      &entries[i],
 			ProviderID: e.ProviderID,
@@ -51,6 +55,7 @@ func (s *StrategyReliable) Rank(req Request, entries []catalog.CatalogEntry, enr
 			Score:      score,
 		})
 	}
+	log.Printf("debug: strategy/reliable: ranked %d candidates after sorting", len(ranked))
 	sort.Slice(ranked, func(i, j int) bool {
 		return ranked[i].Score < ranked[j].Score
 	})

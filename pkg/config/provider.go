@@ -1,6 +1,9 @@
 package config
 
-import "fmt"
+import (
+	"fmt"
+	"log"
+)
 
 // ProviderConfig holds all configuration for a single provider.
 type ProviderConfig struct {
@@ -95,6 +98,7 @@ func (p *ProviderConfig) ResolvedAuth() (header, value string) {
 	if p.APIKeyEnv != "" {
 		if v := lookupEnv(p.APIKeyEnv); v != "" {
 			key = v
+			log.Printf("debug: config: ResolvedAuth: provider=%s using env var %s", p.ID, p.APIKeyEnv)
 		}
 	}
 	h := p.AuthHeader
@@ -105,6 +109,7 @@ func (p *ProviderConfig) ResolvedAuth() (header, value string) {
 	if prefix == "" && h == "Authorization" {
 		prefix = "Bearer "
 	}
+	log.Printf("debug: config: ResolvedAuth: provider=%s header=%s key_set=%v", p.ID, h, key != "")
 	return h, prefix + key
 }
 
@@ -119,24 +124,31 @@ func (p *ProviderConfig) AllKeys() []string {
 	var keys []string
 	if p.APIKey != "" {
 		keys = append(keys, p.APIKey)
+		log.Printf("debug: config: AllKeys: provider=%s found literal api_key", p.ID)
 	}
 	if p.APIKeyEnv != "" {
 		if v := lookupEnv(p.APIKeyEnv); v != "" {
 			keys = append(keys, v)
+			log.Printf("debug: config: AllKeys: provider=%s found env var %s", p.ID, p.APIKeyEnv)
 		}
 		for i := 2; i <= 9; i++ {
 			if v := lookupEnv(fmt.Sprintf("%s_%d", p.APIKeyEnv, i)); v != "" {
 				keys = append(keys, v)
+				log.Printf("debug: config: AllKeys: provider=%s found env var %s_%d", p.ID, p.APIKeyEnv, i)
 			}
 		}
 	}
+	log.Printf("debug: config: AllKeys: provider=%s total keys=%d", p.ID, len(keys))
 	return keys
 }
 
 // MissingKey reports whether the provider expects an API key (api_key_env is
 // set) but none is configured. Keyless providers such as local Ollama never miss one.
 func (p *ProviderConfig) MissingKey() bool {
-	return p.APIKeyEnv != "" && len(p.AllKeys()) == 0
+	result := p.APIKeyEnv != "" && len(p.AllKeys()) == 0
+	log.Printf("debug: config: MissingKey: provider=%s api_key_env=%s all_keys=%d missing=%v",
+		p.ID, p.APIKeyEnv, len(p.AllKeys()), result)
+	return result
 }
 
 // NumKeys returns the number of API keys available for this provider.

@@ -3,6 +3,7 @@ package ratelimit
 
 import (
 	"encoding/json"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -113,6 +114,7 @@ type RateLimitInfo struct {
 // Auth: Authorization: Bearer (standard)
 // Special headers: none; 503+body "loading" signals cold start
 func ExtractRateLimitInfo(providerID string, headers http.Header, body []byte) RateLimitInfo {
+	log.Printf("debug: ratelimit: ExtractRateLimitInfo: provider=%s body_size=%d", providerID, len(body))
 	info := RateLimitInfo{
 		RemainingRequests: -1,
 		RemainingTokens:   -1,
@@ -122,6 +124,7 @@ func ExtractRateLimitInfo(providerID string, headers http.Header, body []byte) R
 	if ra := headers.Get("Retry-After"); ra != "" {
 		if secs, err := strconv.ParseInt(strings.TrimSpace(ra), 10, 64); err == nil {
 			info.RetryAfterMs = secs * 1000
+			log.Printf("debug: ratelimit: ExtractRateLimitInfo: Retry-After=%s -> RetryAfterMs=%d", ra, info.RetryAfterMs)
 		}
 	}
 
@@ -129,8 +132,12 @@ func ExtractRateLimitInfo(providerID string, headers http.Header, body []byte) R
 	if rem := headers.Get("X-RateLimit-Remaining"); rem != "" {
 		if n, err := strconv.Atoi(rem); err == nil {
 			info.RemainingRequests = n
+			log.Printf("debug: ratelimit: ExtractRateLimitInfo: X-RateLimit-Remaining=%s -> RemainingRequests=%d", rem, info.RemainingRequests)
 		}
 	}
+
+	log.Printf("debug: ratelimit: ExtractRateLimitInfo: before provider-specific extraction: RetryAfterMs=%d RemainingRequests=%d",
+		info.RetryAfterMs, info.RemainingRequests)
 
 	switch strings.ToLower(providerID) {
 	case "gemini":
@@ -143,6 +150,8 @@ func ExtractRateLimitInfo(providerID string, headers http.Header, body []byte) R
 		extractOpenRouterHeaders(&info, headers, body)
 	}
 
+	log.Printf("debug: ratelimit: ExtractRateLimitInfo: final: RetryAfterMs=%d ResetTimestamp=%d RemainingRequests=%d RemainingTokens=%d IsRPDExhausted=%v IsDailyLimitExhausted=%v",
+		info.RetryAfterMs, info.ResetTimestamp, info.RemainingRequests, info.RemainingTokens, info.IsRPDExhausted, info.IsDailyLimitExhausted)
 	return info
 }
 
@@ -150,10 +159,14 @@ func ExtractRateLimitInfo(providerID string, headers http.Header, body []byte) R
 // The daily free-tier 429 carries no Retry-After; x-ratelimit-reset is the
 // reset time as a millisecond epoch (next 00:00 UTC for the daily quota).
 func extractOpenRouterHeaders(info *RateLimitInfo, headers http.Header, body []byte) {
+	log.Printf("debug: ratelimit: extractOpenRouterHeaders: body_contains_free_models_per_day=%v",
+		strings.Contains(string(body), "free-models-per-day"))
 	if reset := headers.Get("x-ratelimit-reset"); reset != "" {
 		if ms, err := strconv.ParseInt(strings.TrimSpace(reset), 10, 64); err == nil {
 			info.ResetTimestamp = ms / 1000
 			diff := ms - time.Now().UnixMilli()
+			log.Printf("debug: ratelimit: extractOpenRouterHeaders: x-ratelimit-reset=%s ResetTimestamp=%d diff_ms=%d",
+				reset, info.ResetTimestamp, diff)
 			if diff > info.RetryAfterMs {
 				info.RetryAfterMs = diff
 			}
@@ -164,6 +177,7 @@ func extractOpenRouterHeaders(info *RateLimitInfo, headers http.Header, body []b
 	// which is account-wide — every model of the provider must sit out.
 	if info.RetryAfterMs > 60*60*1000 || strings.Contains(string(body), "free-models-per-day") {
 		info.IsDailyLimitExhausted = true
+		log.Printf("debug: ratelimit: extractOpenRouterHeaders: IsDailyLimitExhausted=true")
 		if info.RetryAfterMs <= 0 {
 			// Body-only daily 429 (no x-ratelimit-reset header): the free
 			// tier resets at the next 00:00 UTC — wait for the reset, not
@@ -172,15 +186,20 @@ func extractOpenRouterHeaders(info *RateLimitInfo, headers http.Header, body []b
 			next := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC).Add(24 * time.Hour)
 			info.ResetTimestamp = next.Unix()
 			info.RetryAfterMs = next.Sub(now).Milliseconds()
+			log.Printf("debug: ratelimit: extractOpenRouterHeaders: body-only daily 429, ResetTimestamp=%d RetryAfterMs=%d",
+				info.ResetTimestamp, info.RetryAfterMs)
 		}
 	}
 }
 
 // extractGeminiHeaders processes Gemini-specific 429 indicators.
 func extractGeminiHeaders(info *RateLimitInfo, headers http.Header, body []byte) {
+	log.Printf("debug: ratelimit: extractGeminiHeaders: body_contains_resource_exhausted=%v",
+		strings.Contains(string(body), "RESOURCE_EXHAUSTED"))
 	// Gemini error body: {"error": {"status": "RESOURCE_EXHAUSTED", "details": [...]}}
 	if strings.Contains(string(body), "RESOURCE_EXHAUSTED") {
 		info.GeminiErrorType = "RESOURCE_EXHAUSTED"
+		log.Printf("debug: ratelimit: extractGeminiHeaders: GeminiErrorType=RESOURCE_EXHAUSTED")
 	}
 
 	// Parse retryDelay from details array if present
@@ -198,6 +217,7 @@ func extractGeminiHeaders(info *RateLimitInfo, headers http.Header, body []byte)
 			if strings.Contains(d.Type, "RetryInfo") && d.RetryDelay != "" {
 				if dur, err := time.ParseDuration(d.RetryDelay); err == nil {
 					ms := dur.Milliseconds()
+					log.Printf("debug: ratelimit: extractGeminiHeaders: retryDelay=%s ms=%d", d.RetryDelay, ms)
 					if ms > info.RetryAfterMs {
 						info.RetryAfterMs = ms
 					}
@@ -212,6 +232,8 @@ func extractGeminiHeaders(info *RateLimitInfo, headers http.Header, body []byte)
 			info.ResetTimestamp = ts
 			nowMs := time.Now().UnixMilli()
 			resetMs := ts * 1000
+			log.Printf("debug: ratelimit: extractGeminiHeaders: X-RateLimit-Reset=%s ResetTimestamp=%d nowMs=%d",
+				reset, info.ResetTimestamp, nowMs)
 			if resetMs > nowMs {
 				diff := resetMs - nowMs
 				if diff > info.RetryAfterMs {
@@ -225,38 +247,45 @@ func extractGeminiHeaders(info *RateLimitInfo, headers http.Header, body []byte)
 	// Wait until midnight Pacific Time, not just 60s.
 	if info.RetryAfterMs > 60*60*1000 {
 		info.IsRPDExhausted = true
+		log.Printf("debug: ratelimit: extractGeminiHeaders: IsRPDExhausted=true")
 	}
 
 	// Remaining request count
 	if rem := headers.Get("X-RateLimit-Remaining"); rem != "" {
 		if n, err := strconv.Atoi(rem); err == nil {
 			info.RemainingRequests = n
+			log.Printf("debug: ratelimit: extractGeminiHeaders: X-RateLimit-Remaining=%s RemainingRequests=%d", rem, info.RemainingRequests)
 		}
 	}
 }
 
 // extractCerebrasHeaders processes Cerebras-specific headers.
 func extractCerebrasHeaders(info *RateLimitInfo, headers http.Header) {
+	log.Printf("debug: ratelimit: extractCerebrasHeaders: starting")
 	// x-ratelimit-reset-tokens is a fractional float (seconds)
 	if tokenReset := headers.Get("x-ratelimit-reset-tokens"); tokenReset != "" {
 		if secs, err := strconv.ParseFloat(strings.TrimSpace(tokenReset), 64); err == nil {
 			info.CerebrasTokResetMs = int64(secs * 1000)
+			log.Printf("debug: ratelimit: extractCerebrasHeaders: x-ratelimit-reset-tokens=%s CerebrasTokResetMs=%d", tokenReset, info.CerebrasTokResetMs)
 		}
 	}
 	// Use token reset if larger than standard Retry-After
 	if info.CerebrasTokResetMs > info.RetryAfterMs {
 		info.RetryAfterMs = info.CerebrasTokResetMs
+		log.Printf("debug: ratelimit: extractCerebrasHeaders: RetryAfterMs updated to %d", info.RetryAfterMs)
 	}
 
 	// Remaining requests (present on every response, not just 429)
 	if rem := headers.Get("x-ratelimit-remaining-requests"); rem != "" {
 		if n, err := strconv.Atoi(rem); err == nil {
 			info.RemainingRequests = n
+			log.Printf("debug: ratelimit: extractCerebrasHeaders: x-ratelimit-remaining-requests=%s RemainingRequests=%d", rem, info.RemainingRequests)
 		}
 	}
 	if rem := headers.Get("x-ratelimit-remaining-tokens"); rem != "" {
 		if n, err := strconv.Atoi(rem); err == nil {
 			info.RemainingTokens = n
+			log.Printf("debug: ratelimit: extractCerebrasHeaders: x-ratelimit-remaining-tokens=%s RemainingTokens=%d", rem, info.RemainingTokens)
 		}
 	}
 
@@ -264,6 +293,7 @@ func extractCerebrasHeaders(info *RateLimitInfo, headers http.Header) {
 	if ts := headers.Get("x-ratelimit-reset-requests"); ts != "" {
 		if secs, err := strconv.ParseFloat(strings.TrimSpace(ts), 64); err == nil {
 			info.ResetTimestamp = time.Now().Unix() + int64(secs)
+			log.Printf("debug: ratelimit: extractCerebrasHeaders: x-ratelimit-reset-requests=%s ResetTimestamp=%d", ts, info.ResetTimestamp)
 		}
 	}
 }
@@ -271,6 +301,7 @@ func extractCerebrasHeaders(info *RateLimitInfo, headers http.Header) {
 // extractGroqHeaders processes Groq-specific headers.
 // Groq uses Go duration strings like "1m0s" or "6.566s" for reset values.
 func extractGroqHeaders(info *RateLimitInfo, headers http.Header) {
+	log.Printf("debug: ratelimit: extractGroqHeaders: starting")
 	// x-ratelimit-reset-requests (Go duration string, e.g. "1m0s")
 	if r := headers.Get("x-ratelimit-reset-requests"); r != "" {
 		if dur, err := time.ParseDuration(r); err == nil {
@@ -278,6 +309,7 @@ func extractGroqHeaders(info *RateLimitInfo, headers http.Header) {
 			if ms := dur.Milliseconds(); ms > info.RetryAfterMs {
 				info.RetryAfterMs = ms
 			}
+			log.Printf("debug: ratelimit: extractGroqHeaders: x-ratelimit-reset-requests=%s GroqResetRequests=%v RetryAfterMs=%d", r, dur, info.RetryAfterMs)
 		}
 	}
 	// x-ratelimit-reset-tokens
@@ -287,25 +319,31 @@ func extractGroqHeaders(info *RateLimitInfo, headers http.Header) {
 			if ms := dur.Milliseconds(); ms > info.RetryAfterMs {
 				info.RetryAfterMs = ms
 			}
+			log.Printf("debug: ratelimit: extractGroqHeaders: x-ratelimit-reset-tokens=%s GroqResetTokens=%v RetryAfterMs=%d", r, dur, info.RetryAfterMs)
 		}
 	}
 
 	if rem := headers.Get("x-ratelimit-remaining-requests"); rem != "" {
 		if n, err := strconv.Atoi(rem); err == nil {
 			info.RemainingRequests = n
+			log.Printf("debug: ratelimit: extractGroqHeaders: x-ratelimit-remaining-requests=%s RemainingRequests=%d", rem, info.RemainingRequests)
 		}
 	}
 	if rem := headers.Get("x-ratelimit-remaining-tokens"); rem != "" {
 		if n, err := strconv.Atoi(rem); err == nil {
 			info.RemainingTokens = n
+			log.Printf("debug: ratelimit: extractGroqHeaders: x-ratelimit-remaining-tokens=%s RemainingTokens=%d", rem, info.RemainingTokens)
 		}
 	}
 }
 
 // WaitDuration returns how long to wait before retrying a request to this provider.
 func (r RateLimitInfo) WaitDuration() time.Duration {
+	log.Printf("debug: ratelimit: WaitDuration: IsRPDExhausted=%v RetryAfterMs=%d", r.IsRPDExhausted, r.RetryAfterMs)
 	if r.IsRPDExhausted {
-		return timeUntilMidnightPT()
+		d := timeUntilMidnightPT()
+		log.Printf("debug: ratelimit: WaitDuration: RPD exhausted, waiting until midnight PT: %v", d)
+		return d
 	}
 	if r.RetryAfterMs > 0 {
 		// Add 10% jitter, capped at 5s: jitter exists to avoid thundering-herd
@@ -318,10 +356,15 @@ func (r RateLimitInfo) WaitDuration() time.Duration {
 		if jitterMs > 0 {
 			// Use deterministic jitter derived from current nanoseconds
 			jitter := time.Duration(time.Now().UnixNano()%jitterMs) * time.Millisecond
-			return time.Duration(r.RetryAfterMs)*time.Millisecond + jitter
+			result := time.Duration(r.RetryAfterMs)*time.Millisecond + jitter
+			log.Printf("debug: ratelimit: WaitDuration: RetryAfterMs=%d jitterMs=%d result=%v", r.RetryAfterMs, jitterMs, result)
+			return result
 		}
-		return time.Duration(r.RetryAfterMs) * time.Millisecond
+		result := time.Duration(r.RetryAfterMs) * time.Millisecond
+		log.Printf("debug: ratelimit: WaitDuration: RetryAfterMs=%d result=%v", r.RetryAfterMs, result)
+		return result
 	}
+	log.Printf("debug: ratelimit: WaitDuration: using default backoff")
 	return defaultBackoff()
 }
 

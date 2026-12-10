@@ -41,12 +41,15 @@ type Runner struct {
 
 // Run executes the benchmark and returns all metrics.
 func (r *Runner) Run(ctx context.Context) ([]BenchMetrics, error) {
+	log.Printf("debug: bench: Run: %d strategies, %d prompts", len(r.Strategies), len(r.Prompts))
 	if len(r.Prompts) == 0 {
 		r.Prompts = DefaultPrompts
+		log.Printf("debug: bench: using default prompts (%d)", len(DefaultPrompts))
 	}
 
 	var results []BenchMetrics
 	entries := r.Catalog.FreeEntries()
+	log.Printf("debug: bench: %d free catalog entries", len(entries))
 
 	for _, strat := range r.Strategies {
 		log.Printf("bench: running strategy %s", strat.Name())
@@ -56,6 +59,7 @@ func (r *Runner) Run(ctx context.Context) ([]BenchMetrics, error) {
 			MaxTokens: 256,
 		}
 		ranked := strat.Rank(stratReq, entries, nil)
+		log.Printf("debug: bench: strategy %s ranked %d candidates", strat.Name(), len(ranked))
 		if len(ranked) == 0 {
 			log.Printf("bench: no models for strategy %s", strat.Name())
 			continue
@@ -69,20 +73,29 @@ func (r *Runner) Run(ctx context.Context) ([]BenchMetrics, error) {
 			}
 			provCfg := r.findProvider(r2.ProviderID)
 			if provCfg == nil {
+				log.Printf("debug: bench: strategy %s model %s/%s: no provider config found, skipping", strat.Name(), r2.ProviderID, r2.ModelID)
 				continue
 			}
+			log.Printf("debug: bench: strategy %s testing model %s/%s", strat.Name(), r2.ProviderID, r2.ModelID)
 
 			for _, prompt := range r.Prompts {
+				log.Printf("debug: bench: strategy %s model %s/%s prompt %s", strat.Name(), r2.ProviderID, r2.ModelID, prompt.Name)
 				m := r.benchOne(ctx, *provCfg, r2.ModelID, strat.Name(), prompt)
 				results = append(results, m)
+				log.Printf("debug: bench: strategy %s model %s/%s prompt %s: status=%d success=%v ttft=%v total=%v",
+					strat.Name(), r2.ProviderID, r2.ModelID, prompt.Name, m.StatusCode, m.Success, m.TTFT, m.TotalDuration)
 			}
 			tested++
 		}
 	}
+	log.Printf("debug: bench: Run complete: %d results", len(results))
 	return results, nil
 }
 
 func (r *Runner) benchOne(ctx context.Context, cfg config.ProviderConfig, modelID, stratName string, prompt BenchPrompt) BenchMetrics {
+	log.Printf("debug: bench: benchOne: provider=%s model=%s strategy=%s prompt=%s endpoint=%s",
+		cfg.ID, modelID, stratName, prompt.Name, strings.TrimRight(cfg.BaseURL, "/")+"/chat/completions")
+
 	endpoint := strings.TrimRight(cfg.BaseURL, "/") + "/chat/completions"
 
 	payload := map[string]any{
@@ -92,12 +105,15 @@ func (r *Runner) benchOne(ctx context.Context, cfg config.ProviderConfig, modelI
 	}
 	if cfg.NativeFeatures.ServiceTier != "" {
 		payload["service_tier"] = cfg.NativeFeatures.ServiceTier
+		log.Printf("debug: bench: benchOne: service_tier=%s", cfg.NativeFeatures.ServiceTier)
 	}
 
 	data, _ := json.Marshal(payload)
+	log.Printf("debug: bench: benchOne: request body=%s", string(data))
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(data))
 	if err != nil {
+		log.Printf("debug: bench: benchOne: failed to build request: %v", err)
 		return BenchMetrics{
 			ProviderID: cfg.ID, ModelID: modelID, StrategyName: stratName,
 			ErrorMsg: err.Error(),
@@ -107,15 +123,18 @@ func (r *Runner) benchOne(ctx context.Context, cfg config.ProviderConfig, modelI
 	h, v := cfg.ResolvedAuth()
 	if v != "" && v != "Bearer " {
 		req.Header.Set(h, v)
+		log.Printf("debug: bench: benchOne: auth header set")
 	}
 	for k, val := range cfg.ExtraHeaders {
 		req.Header.Set(k, val)
+		log.Printf("debug: bench: benchOne: extra header %s=%s", k, val)
 	}
 
 	start := time.Now()
 	resp, err := r.Client.Do(req)
 	ttft := time.Since(start)
 	if err != nil {
+		log.Printf("debug: bench: benchOne: request failed after %v: %v", ttft, err)
 		return BenchMetrics{
 			ProviderID: cfg.ID, ModelID: modelID, StrategyName: stratName,
 			TTFT: ttft, ErrorMsg: err.Error(),
@@ -125,6 +144,8 @@ func (r *Runner) benchOne(ctx context.Context, cfg config.ProviderConfig, modelI
 
 	body, _ := io.ReadAll(resp.Body)
 	totalDur := time.Since(start)
+
+	log.Printf("debug: bench: benchOne: response status=%d body_size=%d total_duration=%v", resp.StatusCode, len(body), totalDur)
 
 	m := BenchMetrics{
 		ProviderID:    cfg.ID,
@@ -152,16 +173,19 @@ func (r *Runner) benchOne(ctx context.Context, cfg config.ProviderConfig, modelI
 		if json.Unmarshal(body, &parsed) == nil {
 			m.PromptTokens = parsed.Usage.PromptTokens
 			m.CompletionTokens = parsed.Usage.CompletionTokens
+			log.Printf("debug: bench: benchOne: usage prompt_tokens=%d completion_tokens=%d", m.PromptTokens, m.CompletionTokens)
 			// Count reasoning tokens from DeepSeek R1
 			if len(parsed.Choices) > 0 {
 				rc := parsed.Choices[0].Message.ReasoningContent
 				if rc != "" {
 					m.ReasoningTokens = len(rc) / 4 // rough token estimate
+					log.Printf("debug: bench: benchOne: reasoning_tokens=%d", m.ReasoningTokens)
 				}
 			}
 		}
 	} else {
 		m.ErrorMsg = fmt.Sprintf("status %d: %s", resp.StatusCode, body)
+		log.Printf("debug: bench: benchOne: error response: %s", m.ErrorMsg)
 	}
 	return m
 }

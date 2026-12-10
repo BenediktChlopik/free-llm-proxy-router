@@ -3,6 +3,7 @@
 package reliability
 
 import (
+	"log"
 	"sync"
 	"time"
 )
@@ -44,11 +45,14 @@ func (t *Tracker) Record(providerID string, success bool) {
 	s.TotalCalls++
 	s.LastUpdated = time.Now()
 
+	oldRate := s.SuccessRate
 	val := 0.0
 	if success {
 		val = 1.0
 	}
 	s.SuccessRate = emaAlpha*val + (1-emaAlpha)*s.SuccessRate
+	log.Printf("debug: reliability: provider=%s success=%v total_calls=%d success_rate=%.4f (was %.4f)",
+		providerID, success, s.TotalCalls, s.SuccessRate, oldRate)
 }
 
 // ShouldCooldown returns true when a provider's EMA failure rate exceeds 50%
@@ -57,10 +61,15 @@ func (t *Tracker) ShouldCooldown(providerID string) bool {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	s, ok := t.stats[providerID]
-	if !ok || s.TotalCalls < 5 {
-		return false
+	result := ok && s.TotalCalls >= 5 && s.SuccessRate < 0.5
+	if result {
+		log.Printf("debug: reliability: provider=%s SHOULD cooldown (total_calls=%d success_rate=%.4f)", providerID, s.TotalCalls, s.SuccessRate)
+	} else if ok {
+		log.Printf("debug: reliability: provider=%s does NOT need cooldown (total_calls=%d success_rate=%.4f)", providerID, s.TotalCalls, s.SuccessRate)
+	} else {
+		log.Printf("debug: reliability: provider=%s has no stats yet", providerID)
 	}
-	return s.SuccessRate < 0.5
+	return result
 }
 
 // SuccessRate returns the current EMA success rate for a provider.
@@ -69,8 +78,10 @@ func (t *Tracker) SuccessRate(providerID string) float64 {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	if s, ok := t.stats[providerID]; ok {
+		log.Printf("debug: reliability: success_rate(%s)=%.4f (total_calls=%d)", providerID, s.SuccessRate, s.TotalCalls)
 		return s.SuccessRate
 	}
+	log.Printf("debug: reliability: success_rate(%s)=default %.4f (no stats)", providerID, defaultSuccessRate)
 	return defaultSuccessRate
 }
 
@@ -81,6 +92,7 @@ func (t *Tracker) All() []ProviderStats {
 	out := make([]ProviderStats, 0, len(t.stats))
 	for _, s := range t.stats {
 		out = append(out, *s)
+		log.Printf("debug: reliability: snapshot provider=%s success_rate=%.4f total_calls=%d", s.ProviderID, s.SuccessRate, s.TotalCalls)
 	}
 	return out
 }
@@ -92,6 +104,7 @@ func (t *Tracker) LoadFrom(stats []ProviderStats) {
 	for _, s := range stats {
 		cp := s
 		t.stats[s.ProviderID] = &cp
+		log.Printf("debug: reliability: loaded provider=%s success_rate=%.4f total_calls=%d", s.ProviderID, s.SuccessRate, s.TotalCalls)
 	}
 }
 

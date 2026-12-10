@@ -3,6 +3,7 @@ package proxy
 import (
 	"log"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -32,6 +33,32 @@ func loggingMiddleware(next http.Handler) http.Handler {
 		next.ServeHTTP(rw, r)
 		log.Printf("%s %s %d %v", r.Method, r.URL.Path, rw.status, time.Since(start))
 	})
+}
+
+// debugLoggingMiddleware logs request and response details at debug level.
+// It does NOT log Authorization headers, request bodies, or API keys.
+func debugLoggingMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		rw := &responseWriter{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rw, r)
+		log.Printf("debug: request: %s %s from %s headers=%v status=%d duration=%v",
+			r.Method, r.URL.Path, r.RemoteAddr, filterHeaders(r.Header), rw.status, time.Since(start))
+	})
+}
+
+// filterHeaders returns a copy of headers with sensitive headers redacted.
+func filterHeaders(h http.Header) map[string]string {
+	out := make(map[string]string, len(h))
+	for k, v := range h {
+		lk := strings.ToLower(k)
+		if lk == "authorization" || lk == "proxy-authorization" || lk == "x-api-key" {
+			out[k] = "[REDACTED]"
+		} else {
+			out[k] = strings.Join(v, ", ")
+		}
+	}
+	return out
 }
 
 // recoveryMiddleware catches panics and returns a 500.

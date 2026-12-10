@@ -1,6 +1,9 @@
 package models
 
-import "time"
+import (
+	"log"
+	"time"
+)
 
 // ModelInstance represents one provider's offering of a model.
 type ModelInstance struct {
@@ -33,39 +36,47 @@ type EnrichedCatalog struct {
 
 // FindByProvider returns all instances for a given provider ID.
 func (ec *EnrichedCatalog) FindByProvider(providerID string) []EnrichedModel {
+	log.Printf("debug: models: EnrichedCatalog.FindByProvider: provider=%s", providerID)
 	var out []EnrichedModel
 	for _, m := range ec.Models {
 		for _, inst := range m.Instances {
 			if inst.ProviderID == providerID {
+				log.Printf("debug: models: EnrichedCatalog.FindByProvider: found model=%s family=%s", m.CanonicalID, m.Family)
 				out = append(out, m)
 				break
 			}
 		}
 	}
+	log.Printf("debug: models: EnrichedCatalog.FindByProvider: found %d models", len(out))
 	return out
 }
 
 // FindByTier returns all enriched models at the given tier.
 func (ec *EnrichedCatalog) FindByTier(tier ModelTier) []EnrichedModel {
+	log.Printf("debug: models: EnrichedCatalog.FindByTier: tier=%s", tier)
 	var out []EnrichedModel
 	for _, m := range ec.Models {
 		if m.Tier == tier {
 			out = append(out, m)
 		}
 	}
+	log.Printf("debug: models: EnrichedCatalog.FindByTier: found %d models", len(out))
 	return out
 }
 
 // FindByCapability returns all enriched models that have the given capability.
 func (ec *EnrichedCatalog) FindByCapability(cap Capability) []EnrichedModel {
+	log.Printf("debug: models: EnrichedCatalog.FindByCapability: capability=%s", cap)
 	var out []EnrichedModel
 	for _, m := range ec.Models {
 		for _, c := range m.Capabilities {
 			if c == cap {
+				log.Printf("debug: models: EnrichedCatalog.FindByCapability: found model=%s family=%s", m.CanonicalID, m.Family)
 				out = append(out, m)
 				break
 			}
 		}
 	}
+	log.Printf("debug: models: EnrichedCatalog.FindByCapability: found %d models", len(out))
 	return out
 }

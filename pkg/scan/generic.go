@@ -44,6 +44,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -84,6 +85,7 @@ func (s *GenericScanner) ScanFreeModels(ctx context.Context, cfg config.Provider
 		endpoint = "/models"
 	}
 	url := strings.TrimRight(cfg.BaseURL, "/") + endpoint
+	log.Printf("debug: GenericScanner: scanning %s endpoint=%s", cfg.ID, endpoint)
 
 	req, err := makeRequest(ctx, url, cfg)
 	if err != nil {
@@ -92,22 +94,38 @@ func (s *GenericScanner) ScanFreeModels(ctx context.Context, cfg config.Provider
 
 	resp, err := s.Client.Do(req)
 	if err != nil {
+		log.Printf("debug: GenericScanner: %s models request error: %v", cfg.ID, err)
 		return nil, fmt.Errorf("%s models request: %w", cfg.ID, err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
+		log.Printf("debug: GenericScanner: %s reading response error: %v", cfg.ID, err)
 		return nil, fmt.Errorf("reading %s response: %w", cfg.ID, err)
 	}
 	if resp.StatusCode != http.StatusOK {
+		preview := string(body)
+		if len(preview) > 200 {
+			preview = preview[:200]
+		}
+		log.Printf("debug: GenericScanner: %s models status %d body=%s", cfg.ID, resp.StatusCode, preview)
 		return nil, fmt.Errorf("%s models: status %d: %s", cfg.ID, resp.StatusCode, body)
 	}
 
+	preview := string(body)
+	if len(preview) > 200 {
+		preview = preview[:200]
+	}
+	log.Printf("debug: GenericScanner: %s response body size=%d first 200 chars=%s", cfg.ID, len(body), preview)
+
 	var gr genericModelsResponse
 	if err := json.Unmarshal(body, &gr); err != nil {
+		log.Printf("debug: GenericScanner: %s parsing error: %v", cfg.ID, err)
 		return nil, fmt.Errorf("parsing %s models: %w", cfg.ID, err)
 	}
+
+	log.Printf("debug: GenericScanner: %s parsed %d data entries", cfg.ID, len(gr.Data))
 
 	tierType := cfg.TierType
 	if tierType == "" {
@@ -115,12 +133,14 @@ func (s *GenericScanner) ScanFreeModels(ctx context.Context, cfg config.Provider
 	}
 
 	var entries []catalog.CatalogEntry
-	for _, raw := range gr.Data {
+	for i, raw := range gr.Data {
 		var m typedModel
 		if err := json.Unmarshal(raw, &m); err != nil {
+			log.Printf("debug: GenericScanner: %s model entry %d parse error: %v", cfg.ID, i, err)
 			return nil, fmt.Errorf("parsing %s model entry: %w", cfg.ID, err)
 		}
 		if !isEligibleModel(cfg.ID, m.ID, m.Type, m.Endpoints) {
+			log.Printf("debug: GenericScanner: %s model %s ineligible (isNonChat=%v)", cfg.ID, m.ID, !catalog.IsChatModel(m.ID))
 			continue
 		}
 		// The per-entry map decode is the scan's hottest loop on big listings
@@ -129,10 +149,12 @@ func (s *GenericScanner) ScanFreeModels(ctx context.Context, cfg config.Provider
 		var rawMap map[string]any
 		if cfg.Discovery.FreeDetectField != "" {
 			if err := json.Unmarshal(raw, &rawMap); err != nil {
+				log.Printf("debug: GenericScanner: %s model entry %d rawMap parse error: %v", cfg.ID, i, err)
 				return nil, fmt.Errorf("parsing %s model entry: %w", cfg.ID, err)
 			}
 		}
 		if !freeByDiscovery(cfg, m.ID, rawMap) {
+			log.Printf("debug: GenericScanner: %s model %s filtered by free detection", cfg.ID, m.ID)
 			continue
 		}
 		entries = append(entries, catalog.CatalogEntry{
@@ -144,7 +166,10 @@ func (s *GenericScanner) ScanFreeModels(ctx context.Context, cfg config.Provider
 			DiscoveredAt:   time.Now(),
 			LastVerifiedAt: time.Now(),
 		})
+		log.Printf("debug: GenericScanner: %s added entry: provider=%s model=%s context_window=%d",
+			cfg.ID, cfg.ID, m.ID, m.ContextLength)
 	}
+	log.Printf("debug: GenericScanner: %s total entries=%d", cfg.ID, len(entries))
 	return entries, nil
 }
 

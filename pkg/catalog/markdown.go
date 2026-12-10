@@ -3,6 +3,7 @@ package catalog
 import (
 	"fmt"
 	"io"
+	"log"
 	"sort"
 	"strings"
 )
@@ -11,10 +12,12 @@ import (
 // page: a per-provider summary table followed by a collapsible model list
 // for each provider.
 func (c *Catalog) WriteMarkdown(w io.Writer) error {
+	log.Printf("debug: catalog: WriteMarkdown: catalog has %d entries", len(c.Entries))
 	byProv := make(map[string][]CatalogEntry)
 	for _, e := range c.FreeEntries() {
 		byProv[e.ProviderID] = append(byProv[e.ProviderID], e)
 	}
+	log.Printf("debug: catalog: WriteMarkdown: %d providers with free entries", len(byProv))
 	provs := make([]string, 0, len(byProv))
 	// Credit-tier providers (a free monthly credit, tier_type "credit") are
 	// counted apart from free tiers: their models spend the credit, so adding
@@ -75,6 +78,9 @@ func (c *Catalog) WriteMarkdown(w io.Writer) error {
 		}
 		b.WriteString("\n</details>\n")
 	}
+
+	log.Printf("debug: catalog: WriteMarkdown: free_total=%d free_provs=%d credit_total=%d credit_provs=%d",
+		freeTotal, freeProvs, creditTotal, creditProvs)
 
 	_, err := io.WriteString(w, b.String())
 	return err

@@ -3,6 +3,8 @@ package proxy
 
 import (
 	"encoding/json"
+	"log"
+	"maps"
 	"strings"
 )
 
@@ -21,23 +23,28 @@ import (
 // so the proxy only needs to send one request for intra-provider fallback.
 // The actual model used is returned in the response body "model" field.
 func BuildOpenRouterRequest(req map[string]any, freeModels []string) map[string]any {
+	log.Printf("debug: proxy/native_fallback: BuildOpenRouterRequest: free_models=%v", freeModels)
 	if len(freeModels) == 0 {
+		log.Printf("debug: proxy/native_fallback: BuildOpenRouterRequest: no free models, returning original request")
 		return req
 	}
 	body := copyMap(req)
 	body["model"] = freeModels[0]
 	body["models"] = freeModels // OpenRouter tries these in order
 	delete(body, "stream")      // non-streaming so fallback chain can parse the JSON response
+	log.Printf("debug: proxy/native_fallback: BuildOpenRouterRequest: model=%s models=%v", freeModels[0], freeModels)
 	return body
 }
 
 // OpenRouterFreeRouterRequest builds a request using the "openrouter/free"
 // ultimate fallback model. OpenRouter picks any available free model.
 func OpenRouterFreeRouterRequest(req map[string]any) map[string]any {
+	log.Printf("debug: proxy/native_fallback: OpenRouterFreeRouterRequest: building openrouter/free request")
 	body := copyMap(req)
 	body["model"] = "openrouter/free"
 	delete(body, "models") // clear any previous models[] array
 	delete(body, "stream") // non-streaming for consistent JSON response
+	log.Printf("debug: proxy/native_fallback: OpenRouterFreeRouterRequest: model=openrouter/free")
 	return body
 }
 
@@ -45,16 +52,16 @@ func OpenRouterFreeRouterRequest(req map[string]any) map[string]any {
 // "messages") are shared with the source — pair with deepCopySlice when a
 // caller needs to own the nested values.
 func copyMap(m map[string]any) map[string]any {
+	log.Printf("debug: proxy/native_fallback: copyMap: copying %d keys", len(m))
 	out := make(map[string]any, len(m))
-	for k, v := range m {
-		out[k] = v
-	}
+	maps.Copy(out, m)
 	return out
 }
 
 // deepCopyValue returns a recursively-copied value for the JSON-shaped data
 // a request body holds (maps, slices, and immutable scalars).
 func deepCopyValue(v any) any {
+	log.Printf("debug: proxy/native_fallback: deepCopyValue: type=%T", v)
 	switch t := v.(type) {
 	case map[string]any:
 		out := make(map[string]any, len(t))
@@ -71,6 +78,7 @@ func deepCopyValue(v any) any {
 
 // deepCopySlice returns a recursively-copied []any.
 func deepCopySlice(s []any) []any {
+	log.Printf("debug: proxy/native_fallback: deepCopySlice: length=%d", len(s))
 	out := make([]any, len(s))
 	for i, v := range s {
 		out[i] = deepCopyValue(v)
@@ -87,14 +95,19 @@ func deepCopySlice(s []any) []any {
 // choice's message content so clients receive only the answer, as with any
 // other OpenAI-compatible provider. Bodies that don't parse are returned as-is.
 func StripGeminiThoughts(body []byte) []byte {
+	log.Printf("debug: proxy/native_fallback: StripGeminiThoughts: body_size=%d", len(body))
 	if !strings.Contains(string(body), "<thought>") {
+		log.Printf("debug: proxy/native_fallback: StripGeminiThoughts: no <thought> tag found")
 		return body
 	}
+	log.Printf("debug: proxy/native_fallback: StripGeminiThoughts: <thought> tag found")
 	var parsed map[string]any
 	if json.Unmarshal(body, &parsed) != nil {
+		log.Printf("debug: proxy/native_fallback: StripGeminiThoughts: failed to parse JSON")
 		return body
 	}
 	choices, _ := parsed["choices"].([]any)
+	log.Printf("debug: proxy/native_fallback: StripGeminiThoughts: choices=%d", len(choices))
 	changed := false
 	for _, c := range choices {
 		choice, _ := c.(map[string]any)
@@ -114,14 +127,18 @@ func StripGeminiThoughts(body []byte) []byte {
 		if trimmed != content {
 			msg["content"] = trimmed
 			changed = true
+			log.Printf("debug: proxy/native_fallback: StripGeminiThoughts: stripped thought block from choice")
 		}
 	}
 	if !changed {
+		log.Printf("debug: proxy/native_fallback: StripGeminiThoughts: no changes made")
 		return body
 	}
 	out, err := json.Marshal(parsed)
 	if err != nil {
+		log.Printf("debug: proxy/native_fallback: StripGeminiThoughts: failed to marshal: %v", err)
 		return body
 	}
+	log.Printf("debug: proxy/native_fallback: StripGeminiThoughts: stripped thought blocks, output_size=%d", len(out))
 	return out
 }

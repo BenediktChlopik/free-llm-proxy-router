@@ -201,6 +201,20 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("unmarshalling config: %w", err)
 	}
 
+	log.Printf("debug: config: loaded config from %s", v.ConfigFileUsed())
+	log.Printf("debug: config: proxy host=%s port=%d log_level=%s strategy=%s cache_ttl=%d",
+		cfg.Proxy.Host, cfg.Proxy.Port, cfg.Proxy.LogLevel, cfg.Proxy.Strategy, cfg.Proxy.CacheTTL)
+	log.Printf("debug: config: catalog path=%s enriched_path=%s max_age_hours=%d auto_scan_on_start=%v",
+		cfg.Catalog.Path, cfg.Catalog.EnrichedPath, cfg.Catalog.MaxAgeHours, cfg.Catalog.AutoScanOnStart)
+	log.Printf("debug: config: fallback retry_on_429=%v retry_on_5xx=%v max_attempts=%d max_models_per_provider=%d request_timeout=%v first_token_timeout=%v",
+		cfg.Fallback.RetryOn429, cfg.Fallback.RetryOn5xx, cfg.Fallback.MaxAttempts,
+		cfg.Fallback.MaxModelsPerProvider, cfg.Fallback.RequestTimeout, cfg.Fallback.FirstTokenTimeout)
+	log.Printf("debug: config: %d providers configured", len(cfg.Providers))
+	for _, p := range cfg.Providers {
+		log.Printf("debug: config: provider: id=%s name=%s base_url=%s enabled=%v priority=%d timeout=%s tier_type=%s api_key_env=%s",
+			p.ID, p.Name, p.BaseURL, p.Enabled, p.Priority, p.Timeout, p.TierType, p.APIKeyEnv)
+	}
+
 	// PROXY_AUTH_TOKEN overrides proxy.auth_token, so the token can live in
 	// the environment or .env instead of a committable config file (docker
 	// compose env_file already injects .env into the container as real env
@@ -208,6 +222,7 @@ func Load(path string) (*Config, error) {
 	// the override is explicit.
 	if v := lookupEnv("PROXY_AUTH_TOKEN"); v != "" {
 		cfg.Proxy.AuthToken = v
+		log.Printf("debug: config: PROXY_AUTH_TOKEN override applied")
 	}
 
 	mu.Lock()
@@ -282,7 +297,7 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("proxy.host", "127.0.0.1")
 	v.SetDefault("proxy.port", 8080)
 	v.SetDefault("proxy.cache_ttl", 300)
-	v.SetDefault("proxy.log_level", "info")
+	v.SetDefault("proxy.log_level", "debug")
 	v.SetDefault("proxy.strategy", "adaptive")
 	v.SetDefault("catalog.path", filepath.Join(NewConfigDir(), "catalog.json"))
 	v.SetDefault("catalog.enriched_path", filepath.Join(NewConfigDir(), "enriched.json"))
@@ -295,6 +310,8 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("fallback.request_timeout", "90s")
 	v.SetDefault("refresh.schedule", "weekly")
 	v.SetDefault("refresh.output_merge", "conservative")
+	log.Printf("debug: config defaults installed: log_level=%s strategy=%s max_age_hours=%d",
+		v.GetString("proxy.log_level"), v.GetString("proxy.strategy"), v.GetInt("catalog.max_age_hours"))
 }
 
 // expandHome replaces a leading ~ with the user's home directory.

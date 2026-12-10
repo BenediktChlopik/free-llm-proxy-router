@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"strings"
@@ -45,10 +46,12 @@ type LLMRefresher struct {
 // Refresh calls the configured LLM with the refresh prompt, parses the diff,
 // and merges it conservatively into the existing catalog.
 func (r *LLMRefresher) Refresh(ctx context.Context, cat *catalog.Catalog, providers []config.ProviderConfig) (*RefreshDiff, error) {
+	log.Printf("debug: scan: LLMRefresher.Refresh: catalog has %d entries, %d providers", len(cat.Entries), len(providers))
 	prompt, err := r.buildPrompt(cat)
 	if err != nil {
 		return nil, fmt.Errorf("building refresh prompt: %w", err)
 	}
+	log.Printf("debug: scan: LLMRefresher.Refresh: prompt length=%d", len(prompt))
 
 	// Find the configured refresh provider
 	var refreshProvider config.ProviderConfig
@@ -63,19 +66,25 @@ func (r *LLMRefresher) Refresh(ctx context.Context, cat *catalog.Catalog, provid
 	if !found {
 		return nil, fmt.Errorf("refresh provider %q not found in config", r.Cfg.Provider)
 	}
+	log.Printf("debug: scan: LLMRefresher.Refresh: using provider=%s model=%s", refreshProvider.ID, r.Cfg.Model)
 
 	// Call the LLM
 	response, err := r.callLLM(ctx, refreshProvider, r.Cfg.Model, prompt)
 	if err != nil {
+		log.Printf("debug: scan: LLMRefresher.Refresh: callLLM error: %v", err)
 		return nil, fmt.Errorf("calling refresh LLM: %w", err)
 	}
+	log.Printf("debug: scan: LLMRefresher.Refresh: LLM response length=%d", len(response))
 
 	// Parse the diff from the response
 	diff, err := parseDiff(response)
 	if err != nil {
+		log.Printf("debug: scan: LLMRefresher.Refresh: parseDiff error: %v", err)
 		return nil, fmt.Errorf("parsing refresh diff: %w", err)
 	}
 
+	log.Printf("debug: scan: LLMRefresher.Refresh: diff changed=%d added=%d removed_confidence=%d",
+		len(diff.Changed), len(diff.Added), len(diff.RemovedConfidence))
 	return diff, nil
 }
 
@@ -84,32 +93,41 @@ func (r *LLMRefresher) Refresh(ctx context.Context, cat *catalog.Catalog, provid
 // - Added entries are appended
 // - RemovedConfidence entries are flagged for reverification, NOT deleted
 func MergeDiff(cat *catalog.Catalog, diff *RefreshDiff) {
+	log.Printf("debug: scan: MergeDiff: catalog has %d entries before merge", len(cat.Entries))
 	for _, changed := range diff.Changed {
 		found := false
 		for i := range cat.Entries {
 			if cat.Entries[i].ProviderID == changed.ProviderID &&
 				cat.Entries[i].ModelID == changed.ModelID {
+				log.Printf("debug: scan: MergeDiff: updating existing entry: provider=%s model=%s", changed.ProviderID, changed.ModelID)
 				cat.Entries[i] = changed
 				found = true
 				break
 			}
 		}
 		if !found {
+			log.Printf("debug: scan: MergeDiff: adding new entry from changed: provider=%s model=%s", changed.ProviderID, changed.ModelID)
 			cat.Entries = append(cat.Entries, changed)
 		}
 	}
 
 	for _, added := range diff.Added {
 		if cat.Find(added.ProviderID, added.ModelID) == nil {
+			log.Printf("debug: scan: MergeDiff: adding new entry: provider=%s model=%s", added.ProviderID, added.ModelID)
 			added.DiscoveredAt = time.Now()
 			cat.Entries = append(cat.Entries, added)
+		} else {
+			log.Printf("debug: scan: MergeDiff: entry already exists, skipping: provider=%s model=%s", added.ProviderID, added.ModelID)
 		}
 	}
 
 	// Flag removed-confidence entries for reverification
 	for _, rc := range diff.RemovedConfidence {
+		log.Printf("debug: scan: MergeDiff: flagging for reverification: provider=%s model=%s confidence=%.2f reason=%s",
+			rc.ProviderID, rc.ModelID, rc.Confidence, rc.Reason)
 		cat.MarkNeedsReverification(rc.ProviderID, rc.ModelID)
 	}
+	log.Printf("debug: scan: MergeDiff: catalog has %d entries after merge", len(cat.Entries))
 }
 
 func (r *LLMRefresher) buildPrompt(cat *catalog.Catalog) (string, error) {
@@ -135,11 +153,14 @@ func catalogSummary(cat *catalog.Catalog) string {
 }
 
 func (r *LLMRefresher) callLLM(ctx context.Context, provider config.ProviderConfig, model, prompt string) (string, error) {
+	log.Printf("debug: scan: LLMRefresher.callLLM: endpoint=%s model=%s", strings.TrimRight(provider.BaseURL, "/")+"/chat/completions", model)
+
 	endpoint := strings.TrimRight(provider.BaseURL, "/") + "/chat/completions"
 
 	// Strip "provider/" prefix if present (e.g. "groq/llama-3.3-70b-versatile" → "llama-3.3-70b-versatile").
 	if idx := strings.IndexByte(model, '/'); idx >= 0 {
 		model = model[idx+1:]
+		log.Printf("debug: scan: LLMRefresher.callLLM: stripped provider prefix, model=%s", model)
 	}
 
 	payload := map[string]any{
@@ -150,6 +171,7 @@ func (r *LLMRefresher) callLLM(ctx context.Context, provider config.ProviderConf
 		},
 	}
 	data, _ := json.Marshal(payload)
+	log.Printf("debug: scan: LLMRefresher.callLLM: request body size=%d", len(data))
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(data))
 	if err != nil {
@@ -160,21 +182,26 @@ func (r *LLMRefresher) callLLM(ctx context.Context, provider config.ProviderConf
 	h, v := provider.ResolvedAuth()
 	if v != "" && v != "Bearer " {
 		req.Header.Set(h, v)
+		log.Printf("debug: scan: LLMRefresher.callLLM: auth header set")
 	}
 	for k, val := range provider.ExtraHeaders {
 		req.Header.Set(k, val)
+		log.Printf("debug: scan: LLMRefresher.callLLM: extra header %s=%s", k, val)
 	}
 
 	resp, err := r.Client.Do(req)
 	if err != nil {
+		log.Printf("debug: scan: LLMRefresher.callLLM: request error: %v", err)
 		return "", err
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
+		log.Printf("debug: scan: LLMRefresher.callLLM: read body error: %v", err)
 		return "", err
 	}
+	log.Printf("debug: scan: LLMRefresher.callLLM: response status=%d body_size=%d", resp.StatusCode, len(body))
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("LLM call failed: status %d: %s", resp.StatusCode, body)
 	}
@@ -187,28 +214,37 @@ func (r *LLMRefresher) callLLM(ctx context.Context, provider config.ProviderConf
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(body, &llmResp); err != nil {
+		log.Printf("debug: scan: LLMRefresher.callLLM: parse response error: %v", err)
 		return "", fmt.Errorf("parsing LLM response: %w", err)
 	}
 	if len(llmResp.Choices) == 0 {
+		log.Printf("debug: scan: LLMRefresher.callLLM: no choices in response")
 		return "", fmt.Errorf("no choices in LLM response")
 	}
+	log.Printf("debug: scan: LLMRefresher.callLLM: response content length=%d", len(llmResp.Choices[0].Message.Content))
 	return llmResp.Choices[0].Message.Content, nil
 }
 
 // parseDiff extracts a RefreshDiff from an LLM response.
 // The LLM is expected to return JSON, but we scan for the first JSON block.
 func parseDiff(content string) (*RefreshDiff, error) {
+	log.Printf("debug: scan: parseDiff: content length=%d", len(content))
 	// Find JSON object in the response
 	start := strings.Index(content, "{")
 	end := strings.LastIndex(content, "}")
 	if start < 0 || end < start {
+		log.Printf("debug: scan: parseDiff: no JSON found in response")
 		return nil, fmt.Errorf("no JSON found in LLM response")
 	}
 	jsonStr := content[start : end+1]
+	log.Printf("debug: scan: parseDiff: extracted JSON length=%d", len(jsonStr))
 
 	var diff RefreshDiff
 	if err := json.Unmarshal([]byte(jsonStr), &diff); err != nil {
+		log.Printf("debug: scan: parseDiff: unmarshal error: %v", err)
 		return nil, fmt.Errorf("parsing diff JSON: %w", err)
 	}
+	log.Printf("debug: scan: parseDiff: parsed diff changed=%d added=%d removed_confidence=%d",
+		len(diff.Changed), len(diff.Added), len(diff.RemovedConfidence))
 	return &diff, nil
 }

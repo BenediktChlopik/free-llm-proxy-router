@@ -147,7 +147,7 @@ func TestServer_ShutdownDrainsInFlightRequests(t *testing.T) {
 	stopped := make(chan error, 1)
 	go func() { stopped <- s.Start(ctx) }()
 	url := "http://127.0.0.1:" + strconv.Itoa(port)
-	for i := 0; i < 100; i++ {
+	for range 100 {
 		if r, err := http.Get(url + "/health"); err == nil {
 			r.Body.Close()
 			break
@@ -237,7 +237,7 @@ func TestFallbackChain_AllKeysBadSkipsProvider(t *testing.T) {
 		t.Fatalf("first request made %d calls, want 2 (one per key)", n)
 	}
 
-	res := fc.attempt(context.Background(), "testprovider", "b", fc.buildBody("testprovider", nil, "b"), 0)
+	res := fc.attempt(context.Background(), "testprovider", "b", fc.buildBody("testprovider", nil, "b"), 0, nil)
 	if res.outcome != outSkipProvider || res.calls != 0 {
 		t.Errorf("attempt with every key bad = outcome %v, %d calls; want outSkipProvider, 0 calls", res.outcome, res.calls)
 	}
@@ -389,7 +389,7 @@ func TestFallbackChain_Moderation403DoesNotCoolKeys(t *testing.T) {
 	fc.Cfg.Providers[0].APIKeyEnv = "FLPR_R5"
 	fc.Execute(context.Background(), hiReq())
 	n := 0
-	for s := 0; s < 3; s++ {
+	for s := range 3 {
 		if rl.IsOnCooldown(authCooldownKey("openrouter2", s, 3)) {
 			n++
 		}

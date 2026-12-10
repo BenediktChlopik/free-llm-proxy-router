@@ -3,6 +3,7 @@ package strategy
 import (
 	"errors"
 	"fmt"
+	"log"
 
 	"github.com/kaiser-data/free-llm-proxy-router/pkg/catalog"
 	"github.com/kaiser-data/free-llm-proxy-router/pkg/config"
@@ -87,16 +88,22 @@ func BuildFilters(cfgs []config.FilterConfig) (Filters, error) {
 // Keeps reports whether every filter lets e serve req. This is the one place
 // an Unknown verdict becomes keep or drop.
 func (fs Filters) Keeps(req Request, e catalog.CatalogEntry) bool {
+	log.Printf("debug: strategy/filter: Keeps: provider=%s model=%s", e.ProviderID, e.ModelID)
 	for _, f := range fs {
-		switch f.Judge(req, e) {
+		v := f.Judge(req, e)
+		log.Printf("debug: strategy/filter: Keeps: filter=%s verdict=%v", f.Name(), v)
+		switch v {
 		case Drop:
+			log.Printf("debug: strategy/filter: Keeps: filter=%s dropped %s/%s", f.Name(), e.ProviderID, e.ModelID)
 			return false
 		case Unknown:
 			if f.dropUnknown {
+				log.Printf("debug: strategy/filter: Keeps: filter=%s unknown+dropUnknown -> drop %s/%s", f.Name(), e.ProviderID, e.ModelID)
 				return false
 			}
 		}
 	}
+	log.Printf("debug: strategy/filter: Keeps: all filters passed %s/%s", e.ProviderID, e.ModelID)
 	return true
 }
 
@@ -106,7 +113,9 @@ func (fs Filters) Keeps(req Request, e catalog.CatalogEntry) bool {
 // allocation); a new slice is made only once a filter drops something.
 // The result may be empty.
 func (fs Filters) Apply(req Request, entries []catalog.CatalogEntry) []catalog.CatalogEntry {
+	log.Printf("debug: strategy/filter: Apply: %d entries, %d filters", len(entries), len(fs))
 	if len(fs) == 0 {
+		log.Printf("debug: strategy/filter: Apply: no filters, returning all entries")
 		return entries
 	}
 	var kept []catalog.CatalogEntry // nil until the first entry is dropped
@@ -117,14 +126,17 @@ func (fs Filters) Apply(req Request, entries []catalog.CatalogEntry) []catalog.C
 			}
 			continue
 		}
+		log.Printf("debug: strategy/filter: Apply: entry %d provider=%s model=%s dropped by filter", i, e.ProviderID, e.ModelID)
 		if kept == nil {
 			kept = make([]catalog.CatalogEntry, i, len(entries))
 			copy(kept, entries[:i])
 		}
 	}
 	if kept == nil {
+		log.Printf("debug: strategy/filter: Apply: all %d entries passed", len(entries))
 		return entries
 	}
+	log.Printf("debug: strategy/filter: Apply: %d entries kept out of %d", len(kept), len(entries))
 	return kept
 }
 
@@ -169,13 +181,19 @@ func newContextFitFilter(settings map[string]any) (Filter, error) {
 func (f *contextFitFilter) Name() string { return "context-fit" }
 
 func (f *contextFitFilter) Judge(req Request, e catalog.CatalogEntry) Verdict {
+	log.Printf("debug: strategy/filter: contextFitFilter.Judge: provider=%s model=%s contextWindow=%d margin=%.1f promptTokens=%d maxTokens=%d",
+		e.ProviderID, e.ModelID, e.ContextWindow, f.margin, req.EstimatedPromptTokens, req.MaxTokens)
 	if e.ContextWindow <= 0 {
+		log.Printf("debug: strategy/filter: contextFitFilter.Judge: contextWindow<=0 -> Unknown")
 		return Unknown
 	}
 	required := float64(req.EstimatedPromptTokens+req.MaxTokens) * f.margin
+	log.Printf("debug: strategy/filter: contextFitFilter.Judge: required=%.1f contextWindow=%d", required, e.ContextWindow)
 	if required > float64(e.ContextWindow) {
+		log.Printf("debug: strategy/filter: contextFitFilter.Judge: required > contextWindow -> Drop")
 		return Drop
 	}
+	log.Printf("debug: strategy/filter: contextFitFilter.Judge: required <= contextWindow -> Keep")
 	return Keep
 }
 
@@ -194,26 +212,34 @@ func newToolCallingFilter(settings map[string]any) (Filter, error) {
 func (toolCallingFilter) Name() string { return "tool-calling" }
 
 func (toolCallingFilter) Judge(req Request, e catalog.CatalogEntry) Verdict {
+	log.Printf("debug: strategy/filter: toolCallingFilter.Judge: provider=%s model=%s hasTools=%v", e.ProviderID, e.ModelID, req.HasTools)
 	if !req.HasTools {
+		log.Printf("debug: strategy/filter: toolCallingFilter.Judge: no tools -> Keep")
 		return Keep
 	}
 	params, ok := supportedParameters(e)
 	if !ok {
+		log.Printf("debug: strategy/filter: toolCallingFilter.Judge: no supported_parameters metadata -> Unknown")
 		return Unknown
 	}
+	log.Printf("debug: strategy/filter: toolCallingFilter.Judge: supported_parameters=%v", params)
 	for _, p := range params {
 		if p == "tools" {
+			log.Printf("debug: strategy/filter: toolCallingFilter.Judge: tools supported -> Keep")
 			return Keep
 		}
 	}
+	log.Printf("debug: strategy/filter: toolCallingFilter.Judge: tools not supported -> Drop")
 	return Drop // the provider listed its parameters and tools is not one
 }
 
 // supportedParameters reads the "supported_parameters" metadata: []string
 // straight from a scan, []any once the catalog has been through JSON.
 func supportedParameters(e catalog.CatalogEntry) ([]string, bool) {
+	log.Printf("debug: strategy/filter: supportedParameters: provider=%s model=%s metadata=%v", e.ProviderID, e.ModelID, e.Metadata)
 	switch v := e.Metadata["supported_parameters"].(type) {
 	case []string:
+		log.Printf("debug: strategy/filter: supportedParameters: found []string: %v", v)
 		return v, true
 	case []any:
 		out := make([]string, 0, len(v))
@@ -222,7 +248,9 @@ func supportedParameters(e catalog.CatalogEntry) ([]string, bool) {
 				out = append(out, s)
 			}
 		}
+		log.Printf("debug: strategy/filter: supportedParameters: found []any: %v", out)
 		return out, true
 	}
+	log.Printf("debug: strategy/filter: supportedParameters: no supported_parameters metadata")
 	return nil, false
 }

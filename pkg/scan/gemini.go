@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -54,11 +55,13 @@ func (s *GeminiScanner) ScanFreeModels(ctx context.Context, cfg config.ProviderC
 	if cfg.Discovery.ModelsEndpoint != "" {
 		discoveryURL = cfg.Discovery.ModelsEndpoint
 	}
+	log.Printf("debug: GeminiScanner: scanning discovery URL=%s", discoveryURL)
 
 	// The key goes in the x-goog-api-key header, never the URL: Go's
 	// *url.Error includes the full URL, and scan errors are logged.
 	// Use ResolvedAPIKey so dotenv-loaded values are picked up.
 	apiKey := cfg.ResolvedAPIKey()
+	log.Printf("debug: GeminiScanner: resolved api_key=%v", apiKey != "")
 
 	var allModels []geminiModel
 	pageToken := ""
@@ -79,23 +82,30 @@ func (s *GeminiScanner) ScanFreeModels(ctx context.Context, cfg config.ProviderC
 
 		resp, err := s.Client.Do(req)
 		if err != nil {
+			log.Printf("debug: GeminiScanner: %s models request error: %v", cfg.ID, err)
 			return nil, fmt.Errorf("gemini models request: %w", err)
 		}
 
 		body, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		if err != nil {
+			log.Printf("debug: GeminiScanner: %s reading response error: %v", cfg.ID, err)
 			return nil, fmt.Errorf("reading gemini response: %w", err)
 		}
 		if resp.StatusCode != http.StatusOK {
+			log.Printf("debug: GeminiScanner: %s models status %d body=%s", cfg.ID, resp.StatusCode, string(body[:min(len(body), 200)]))
 			return nil, fmt.Errorf("gemini models: status %d: %s", resp.StatusCode, body)
 		}
 
+		log.Printf("debug: GeminiScanner: %s response body size=%d first 200 chars=%s", cfg.ID, len(body), string(body[:min(len(body), 200)]))
+
 		var gr geminiModelsResponse
 		if err := json.Unmarshal(body, &gr); err != nil {
+			log.Printf("debug: GeminiScanner: %s parsing error: %v", cfg.ID, err)
 			return nil, fmt.Errorf("parsing gemini models: %w", err)
 		}
 
+		log.Printf("debug: GeminiScanner: %s parsed %d models from response", cfg.ID, len(gr.Models))
 		allModels = append(allModels, gr.Models...)
 		if gr.NextPageToken == "" {
 			break
@@ -103,18 +113,24 @@ func (s *GeminiScanner) ScanFreeModels(ctx context.Context, cfg config.ProviderC
 		pageToken = gr.NextPageToken
 	}
 
+	log.Printf("debug: GeminiScanner: %s total models collected=%d", cfg.ID, len(allModels))
+
 	var entries []catalog.CatalogEntry
-	for _, m := range allModels {
+	for i, m := range allModels {
 		if !supportsGenerateContent(m.SupportedGenerationMethods) {
+			log.Printf("debug: GeminiScanner: %s model[%d] %s unsupported generation methods %v",
+				cfg.ID, i, m.Name, m.SupportedGenerationMethods)
 			continue
 		}
 		// Normalise the model ID: strip "models/" prefix
 		modelID := strings.TrimPrefix(m.Name, "models/")
 		if modelID == "" {
+			log.Printf("debug: GeminiScanner: %s model[%d] empty modelID after prefix strip", cfg.ID, i)
 			continue
 		}
 		// Skip paid-only and non-chat models (image, music, speech, robotics…)
 		if isGeminiPaidOnly(modelID) || isNonChatModel(modelID) {
+			log.Printf("debug: GeminiScanner: %s model %s paid-only or non-chat", cfg.ID, modelID)
 			continue
 		}
 
@@ -128,7 +144,10 @@ func (s *GeminiScanner) ScanFreeModels(ctx context.Context, cfg config.ProviderC
 			DiscoveredAt:   time.Now(),
 			LastVerifiedAt: time.Now(),
 		})
+		log.Printf("debug: GeminiScanner: %s added entry: provider=%s model=%s context_window=%d",
+			cfg.ID, cfg.ID, modelID, contextWindow)
 	}
+	log.Printf("debug: GeminiScanner: %s total entries=%d", cfg.ID, len(entries))
 	return entries, nil
 }
 

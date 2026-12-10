@@ -1,6 +1,7 @@
 package ratelimit
 
 import (
+	"log"
 	"sync"
 	"time"
 )
@@ -202,6 +203,9 @@ func (g *GlobalTracker) SetCooldown(providerID string, until time.Time) {
 	// Only extend cooldown, never shorten it.
 	if existing, ok := g.cooldowns[providerID]; !ok || until.After(existing) {
 		g.cooldowns[providerID] = until
+		log.Printf("debug: ratelimit: cooldown set for %s until %s (remaining %v)", providerID, until.Format(time.RFC3339), time.Until(until))
+	} else {
+		log.Printf("debug: ratelimit: cooldown for %s already extends to %s, keeping later", providerID, existing.Format(time.RFC3339))
 	}
 }
 
@@ -210,7 +214,13 @@ func (g *GlobalTracker) IsOnCooldown(providerID string) bool {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	until, ok := g.cooldowns[providerID]
-	return ok && time.Now().Before(until)
+	result := ok && time.Now().Before(until)
+	if result {
+		log.Printf("debug: ratelimit: %s is on cooldown until %s (remaining %v)", providerID, until.Format(time.RFC3339), time.Until(until))
+	} else {
+		log.Printf("debug: ratelimit: %s is NOT on cooldown", providerID)
+	}
+	return result
 }
 
 // CooldownUntil returns the cooldown expiry for a key and whether it is

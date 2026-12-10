@@ -41,7 +41,7 @@ func benchServer(b *testing.B, entries int) *Server {
 	}
 	cfg.Proxy.Strategy = "adaptive"
 	cat := &catalog.Catalog{}
-	for i := 0; i < entries; i++ {
+	for i := range entries {
 		cat.Entries = append(cat.Entries, catalog.CatalogEntry{
 			ProviderID:    providers[i%len(providers)],
 			ModelID:       fmt.Sprintf("vendor/model-%d-instruct", i),

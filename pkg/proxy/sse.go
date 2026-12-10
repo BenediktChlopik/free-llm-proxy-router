@@ -3,6 +3,7 @@ package proxy
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"time"
 )
@@ -14,6 +15,7 @@ import (
 //
 // If body is not a parseable chat completion it is written as plain JSON.
 func writeCompletionAsSSE(w http.ResponseWriter, body []byte) {
+	log.Printf("debug: proxy/sse: writeCompletionAsSSE: body_size=%d", len(body))
 	var c struct {
 		ID                string           `json:"id"`
 		Created           int64            `json:"created"`
@@ -23,11 +25,13 @@ func writeCompletionAsSSE(w http.ResponseWriter, body []byte) {
 		Usage             map[string]any   `json:"usage,omitempty"`
 	}
 	if err := json.Unmarshal(body, &c); err != nil || len(c.Choices) == 0 {
+		log.Printf("debug: proxy/sse: writeCompletionAsSSE: unparseable or empty choices, writing as plain JSON")
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		w.Write(body)
 		return
 	}
+	log.Printf("debug: proxy/sse: writeCompletionAsSSE: id=%s model=%s choices=%d", c.ID, c.Model, len(c.Choices))
 	if c.ID == "" {
 		c.ID = fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano())
 	}
