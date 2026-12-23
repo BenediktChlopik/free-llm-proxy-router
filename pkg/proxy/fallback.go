@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -74,6 +75,9 @@ type Response struct {
 	// Truncated marks an empty finish_reason=length reply returned only because
 	// nothing better answered; it must not be cached.
 	Truncated bool
+	// ContextWindow is the catalog's context window in tokens for the model
+	// that served the request; 0 when unknown.
+	ContextWindow int
 
 	// stream is set when the provider answered with SSE and content is
 	// flowing; Body is then unused and the caller must write or Close it.
@@ -393,6 +397,9 @@ func (fc *FallbackChain) attempt(ctx context.Context, providerID, modelID string
 			callCfg.APIKeyEnv = ""
 		}
 		res := fc.callOnce(ctx, callCfg, providerID, modelID, body, estTokens)
+		if res.resp != nil {
+			res.resp.ContextWindow = fc.contextWindow(providerID, modelID, res.resp.UsedModel, body)
+		}
 		calls += res.calls
 		res.calls = calls
 		if isKeyRejection(res.resp) {
@@ -974,4 +981,40 @@ func hasContent(v any) bool {
 		}
 	}
 	return false
+}
+
+// contextWindowHeader tells the client the context window of the serving
+// model. A header keeps the body OpenAI-compatible.
+const contextWindowHeader = "X-Context-Window"
+
+// contextWindow looks up the model that answered. If the catalog does not
+// know that name, the requested model's window applies only when no other
+// model could have answered (no "models" list in body).
+func (fc *FallbackChain) contextWindow(providerID, modelID, usedModel string, body map[string]any) int {
+	if fc.Catalog == nil {
+		return 0
+	}
+	requested := 0
+	for _, e := range fc.Catalog.ByProvider(providerID) {
+		if usedModel != "" && e.ModelID == usedModel {
+			return e.ContextWindow
+		}
+		if e.ModelID == modelID {
+			requested = e.ContextWindow
+		}
+	}
+	if _, several := body["models"]; several {
+		return 0
+	}
+	return requested
+}
+
+// setContextWindow sets the header, or removes an upstream one when the
+// window is unknown.
+func setContextWindow(h http.Header, tokens int) {
+	if tokens <= 0 {
+		h.Del(contextWindowHeader)
+		return
+	}
+	h.Set(contextWindowHeader, strconv.Itoa(tokens))
 }

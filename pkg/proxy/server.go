@@ -378,7 +378,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	// Check cache for non-streaming requests that ask for a repeatable answer.
 	useCache := !req.Stream && cacheable(raw)
 	if useCache {
-		if cached := s.cache.Get(raw); cached != nil {
+		if cached, window := s.cache.Get(raw); cached != nil {
+			setContextWindow(w.Header(), window)
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("X-Cache", "HIT")
 			w.Write(cached)
@@ -467,10 +468,12 @@ func (s *Server) serveDirectModel(w http.ResponseWriter, r *http.Request, conf *
 				return
 			}
 			if req.Stream {
+				setContextWindow(w.Header(), resp.ContextWindow)
 				writeCompletionAsSSE(w, resp.Body)
 				return
 			}
 			copyUpstreamHeaders(w.Header(), resp.Header)
+			setContextWindow(w.Header(), resp.ContextWindow)
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(resp.StatusCode)
 			w.Write(resp.Body)
@@ -580,18 +583,20 @@ func (s *Server) executeStrategyChain(w http.ResponseWriter, r *http.Request, co
 		if resp.UsedModel != "" {
 			w.Header().Set("X-Used-Model", resp.UsedModel)
 		}
+		setContextWindow(w.Header(), resp.ContextWindow)
 		writeCompletionAsSSE(w, resp.Body)
 		return
 	}
 
 	if !req.Stream && resp.StatusCode == http.StatusOK && !resp.Truncated && cacheable(raw) {
-		s.cache.Set(raw, resp.Body)
+		s.cache.Set(raw, resp.Body, resp.ContextWindow)
 	}
 
 	copyUpstreamHeaders(w.Header(), resp.Header)
 	if resp.UsedModel != "" {
 		w.Header().Set("X-Used-Model", resp.UsedModel)
 	}
+	setContextWindow(w.Header(), resp.ContextWindow)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(resp.StatusCode)
 	w.Write(resp.Body)

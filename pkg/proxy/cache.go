@@ -10,8 +10,9 @@ import (
 
 // CacheEntry holds a cached response with its expiry time.
 type CacheEntry struct {
-	Body      []byte
-	ExpiresAt time.Time
+	ContextWindow int
+	Body          []byte
+	ExpiresAt     time.Time
 }
 
 // ResponseCache caches non-streaming responses keyed by a hash of the request
@@ -50,27 +51,27 @@ func NewResponseCache(ttlSeconds int) *ResponseCache {
 }
 
 // Get returns a cached response for the given request body, or nil if not cached.
-func (c *ResponseCache) Get(reqBody map[string]any) []byte {
+func (c *ResponseCache) Get(reqBody map[string]any) ([]byte, int) {
 	if c.ttl <= 0 {
-		return nil // cache off: skip serialising and hashing the request
+		return nil, 0 // cache off: skip serialising and hashing the request
 	}
 	key := cacheKey(reqBody)
 	c.mu.RLock()
 	e, ok := c.entries[key]
 	c.mu.RUnlock()
 	if !ok || time.Now().After(e.ExpiresAt) {
-		return nil
+		return nil, 0
 	}
-	return e.Body
+	return e.Body, e.ContextWindow
 }
 
 // Set stores a response in the cache.
-func (c *ResponseCache) Set(reqBody map[string]any, respBody []byte) {
+func (c *ResponseCache) Set(reqBody map[string]any, respBody []byte, contextWindow int) {
 	if c.ttl <= 0 || len(respBody) > cacheMaxEntryBytes {
 		return
 	}
 	key := cacheKey(reqBody)
-	e := &CacheEntry{Body: respBody, ExpiresAt: time.Now().Add(c.ttl)}
+	e := &CacheEntry{Body: respBody, ContextWindow: contextWindow, ExpiresAt: time.Now().Add(c.ttl)}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.remove(key)

@@ -84,7 +84,7 @@ func TestResponseCache_StaysWithinByteBudget(t *testing.T) {
 	c.maxBytes = 10 * (1000 + cacheEntryOverhead)
 	body := []byte(strings.Repeat("x", 1000))
 	for i := 0; i < 50; i++ {
-		c.Set(cacheReq(i), body)
+		c.Set(cacheReq(i), body, 0)
 		if c.bytes > c.maxBytes {
 			t.Fatalf("after %d sets: %d bytes, budget %d", i+1, c.bytes, c.maxBytes)
 		}
@@ -92,18 +92,18 @@ func TestResponseCache_StaysWithinByteBudget(t *testing.T) {
 	if len(c.entries) != 10 {
 		t.Errorf("entries = %d, want 10 (budget holds 10)", len(c.entries))
 	}
-	if c.Get(cacheReq(49)) == nil {
+	if b, _ := c.Get(cacheReq(49)); b == nil {
 		t.Error("the newest answer must be cached")
 	}
 
 	before := c.bytes
-	c.Set(cacheReq(49), body) // same key again
+	c.Set(cacheReq(49), body, 0) // same key again
 	if c.bytes != before {
 		t.Errorf("replacing a key changed bytes %d → %d", before, c.bytes)
 	}
 
-	c.Set(cacheReq(1000), make([]byte, cacheMaxEntryBytes+1))
-	if c.Get(cacheReq(1000)) != nil {
+	c.Set(cacheReq(1000), make([]byte, cacheMaxEntryBytes+1), 0)
+	if b, _ := c.Get(cacheReq(1000)); b != nil {
 		t.Error("an answer over cacheMaxEntryBytes must not be cached")
 	}
 

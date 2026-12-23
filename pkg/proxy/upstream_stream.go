@@ -213,6 +213,7 @@ func writeUpstreamStream(w http.ResponseWriter, resp *Response) {
 	if resp.UsedModel != "" {
 		w.Header().Set("X-Used-Model", resp.UsedModel)
 	}
+	setContextWindow(w.Header(), resp.ContextWindow)
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("X-Accel-Buffering", "no")
